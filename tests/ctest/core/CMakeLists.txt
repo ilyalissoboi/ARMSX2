@@ -62,11 +62,9 @@ add_pcsx2_test(core_test
 	StubHost.cpp
 )
 
-target_compile_definitions(core_test PRIVATE
-	GAME_LIST_TEST_DATABASE_PATH="${PROJECT_SOURCE_DIR}/bin/resources/GameIndex.yaml"
-)
-
 # The game database tests parse the real GameIndex.yaml and the mobile overlay from the source tree.
+set_source_files_properties(game_list_database_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"GAME_LIST_TEST_DATABASE_PATH=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";GAME_LIST_TEST_OVERLAY_PATH=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
 set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_GAMEINDEX_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";ARMSX2_GAMEDB_OVERLAY_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
 
