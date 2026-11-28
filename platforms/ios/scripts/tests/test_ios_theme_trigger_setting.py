@@ -2,12 +2,13 @@
 
 import unittest
 
-from ios_source import SWIFT, block, read, without_comments
+from ios_source import block, read, swift, without_comments
 
 
-SETTINGS = SWIFT / "Models/UIFrameRateSettings.swift"
-ROUTER = SWIFT / "Models/MenuControllerInputRouter.swift"
-APPEARANCE = SWIFT / "Views/Settings/AppearanceSettingsView.swift"
+SETTINGS = swift("UIFrameRateSettings.swift")
+ROUTER = swift("MenuControllerInputRouter+Shortcuts.swift")
+APPEARANCE = swift("AppearanceSettingsView.swift")
+INTERFACE = swift("AppearanceInterfaceSections.swift")
 
 
 class ThemeTriggerSetting(unittest.TestCase):
@@ -18,11 +19,11 @@ class ThemeTriggerSetting(unittest.TestCase):
         self.assertIn("changesThemeWithTriggers = defaults.object(forKey: Keys.themeTriggers) as? Bool ?? false", source)
 
     def test_the_triggers_check_it(self):
-        trigger = block(without_comments(read(ROUTER)), "private func updateThemePresetButton(")
+        trigger = block(without_comments(read(ROUTER)), "func updateThemePresetButton(")
         self.assertIn("UIFrameRateSettings.shared.changesThemeWithTriggers", trigger)
 
     def test_appearance_offers_it_to_the_pad(self):
-        source = without_comments(read(APPEARANCE))
+        source = without_comments(read(APPEARANCE) + read(INTERFACE))
         self.assertIn("isOn: $frameRates.changesThemeWithTriggers", source)
         self.assertEqual(source.count('"settings.appearance.theme-triggers"'), 2)
 

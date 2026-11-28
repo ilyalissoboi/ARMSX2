@@ -4,18 +4,18 @@
 import re
 import unittest
 
-from ios_source import SWIFT, at, block, read
+from ios_source import at, block, read, swift
 
-INSTALLER = SWIFT / "Models/ShaderCatalogInstaller.swift"
-CATALOG = SWIFT / "Models/ShaderCatalog.swift"
-BROWSER = SWIFT / "Views/Settings/ShaderCatalogBrowserView.swift"
-ROOT_VIEW = SWIFT / "Views/RootView.swift"
-PER_GAME = SWIFT / "Models/PerGameShaderSelection.swift"
+INSTALLER = swift("ShaderCatalogInstaller.swift")
+CATALOG = swift("ShaderCatalog.swift")
+BROWSER = swift("ShaderCatalogBrowserView.swift")
+ROOT_LIFECYCLE = swift("RootLifecycleModifier.swift")
+PER_GAME = swift("PerGameShaderSelection.swift")
 
 
 class Downloader(unittest.TestCase):
     def setUp(self):
-        for path in (INSTALLER, CATALOG, BROWSER, ROOT_VIEW, PER_GAME):
+        for path in (INSTALLER, CATALOG, BROWSER, ROOT_LIFECYCLE, PER_GAME):
             self.assertTrue(path.is_file(), "missing %s" % path)
         self.installer = read(INSTALLER)
         self.catalog = read(CATALOG)
@@ -62,8 +62,8 @@ class Downloader(unittest.TestCase):
     def test_the_staging_sweep_runs_at_launch(self):
         """`defer` does not run when iOS kills a backgrounded app mid-download."""
         self.assertIn("static func sweepStagedDownloads", self.installer)
-        self.assertIn("ShaderCatalogInstaller.sweepStagedDownloads()", read(ROOT_VIEW),
-                      "RootView does not call ShaderCatalogInstaller.sweepStagedDownloads()")
+        self.assertIn("ShaderCatalogInstaller.sweepStagedDownloads()", read(ROOT_LIFECYCLE),
+                      "RootLifecycleModifier does not call ShaderCatalogInstaller.sweepStagedDownloads()")
 
     def test_the_base_url_is_https_and_there_is_one_of_it(self):
         bases = re.findall(r'defaultBase\s*=\s*"([^"]+)"', self.catalog)
@@ -86,7 +86,7 @@ class Downloader(unittest.TestCase):
 
     def test_the_base_pack_replaces_its_folder_instead_of_landing_beside_it(self):
         """Downloading RetroArch Slang Shaders again replaces shaders/shaders_slang."""
-        importer = read(SWIFT / "Models/ShaderPackImporter.swift")
+        importer = read(swift("ShaderPackImporter.swift"))
         self.assertIn('"https://buildbot.libretro.com/assets/frontend/shaders_slang.zip"', importer)
         self.assertIn("await download(ShaderPresetLibrary.basePackFolderName, from: { Self.basePackURL }",
                       importer, "the base pack doesn't go through the replacing download")
@@ -113,8 +113,8 @@ class Downloader(unittest.TestCase):
 class BrowserReachability(unittest.TestCase):
     """Where the Download Shaders row sits, and whether both hosts can push it."""
 
-    SECTION = SWIFT / "Views/Settings/ShaderChainSection.swift"
-    PAGE = SWIFT / "Views/Settings/ShaderSettingsView.swift"
+    SECTION = swift("ShaderChainSection.swift")
+    PAGE = swift("ShaderSettingsView.swift")
 
     def test_the_download_row_sits_above_install(self):
         text = read(self.SECTION)
@@ -163,7 +163,7 @@ class BrowserReachability(unittest.TestCase):
         self.assertRegex(
             read(self.SECTION), r"onClose:\s*\{\s*browseRequest = nil\s*\}",
             "the Shaders section no longer closes the preset sheet on a pick")
-        browser = read(SWIFT / "Views/Settings/ShaderPresetBrowserView.swift")
+        browser = read(swift("ShaderPresetBrowserView.swift"))
         select = block(browser, "private func select(")
         self.assertLess(at(select, "onSelect(", "the pick"), at(select, "onClose()", "the close"),
                         "select() does not close the sheet through onClose after the pick")

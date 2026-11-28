@@ -129,6 +129,19 @@ enum class DriverBug : u8
 	/// The trigger is run history, not anything the draw carries, so it cannot be probed at
 	/// start-up and no emission order avoids it.
 	BrokenBlendConstant,
+	/// The shader compiler crashes on any pipeline that queries an image size (textureSize).
+	BrokenImageQuery,
+	/// A draw that samples with implicit derivatives (the hardware's lod), drawn in one host draw with draws of
+	/// another kind, gets some pixels wrong, differently from one replay to the next. The run emitter then keeps
+	/// one sampling call per group (GSRunsPolicy::LodJoins).
+	BrokenMixedSamplingDerivatives,
+	/// The GPU stalls when a run draw samples many textures through the filtered sampler. The run program filters
+	/// single-level textures by hand from texelFetch there, past a bound on the textures a group samples through the
+	/// sampler (GSRunsPolicy::PlaceRow).
+	StallsOnFilteredRunSampling,
+	/// After a run-program draw, draws whose textures are bound with push descriptors sample the wrong texture (a
+	/// full-screen background drawn as a glyph sheet). The run program stays off (GSRunsPolicy::DriverDrawsRuns).
+	BrokenPushDescriptorsAfterRunDraw,
 	Count,
 };
 
@@ -175,6 +188,9 @@ enum class DriverWorkaround : u8
 	/// extensions stay enabled, only their use is off. No rule declares it yet: it is the switch
 	/// that excludes one driver without new code.
 	ReadBackRemotePlayFrames,
+	/// Take texture sizes from a uniform or push constant instead of textureSize(). The utility shaders
+	/// always do; tfx.glsl's anisotropic filter only does with this bit set.
+	PassTextureSizeInUniform,
 	Count,
 };
 
@@ -262,12 +278,23 @@ struct MobileDriverProfile
 	/// our barriers give the ordering. Weaker than orders_declared_feedback_loop, which lets the
 	/// barriers go and wins if both are set.
 	///
-	/// True for Turnip on Adreno 730 and up and on the 722, where the copy road renders wrong. The
-	/// barrier-less declared road races on a7xx under stock Turnip, which never emits the ordering
-	/// state there; a generation-2 build does, and on the 730 and up orders_declared_feedback_loop is
-	/// set as well and wins. On the 722 it is not set: with the barriers dropped that part drew a
-	/// different picture on each run of two dumps (Duo, 2026-10-21), so it keeps our barriers.
+	/// True for Turnip on Adreno 730 and up, on the 722 and on every 8xx part. On the 7xx parts the copy
+	/// road renders wrong; on the 830, the one 8xx part run, it draws the same pixels with several times
+	/// the passes and copies. The barrier-less declared road races on a7xx under stock Turnip, which
+	/// never emits the ordering state there; a generation-2 build does, and on the 730 and up
+	/// orders_declared_feedback_loop is set as well and wins. On the 722 it is not set: without our
+	/// barriers that part renders a different picture on each run, so it keeps them. On an 8xx part this
+	/// is set and orders_declared_feedback_loop never is: no build carries the ordering fix for 8xx.
 	bool prefers_declared_loop_with_barriers = false;
+
+	/// Only the destination-alpha draws that the stencil-one mode would otherwise serve with a stencil
+	/// setup pass take the declared loop with a barrier; every other self-read stays on the copy
+	/// road. Weaker than both facts above, which put every self-read in the pass and win if set.
+	///
+	/// True for Turnip on the Adreno 613. On its copy road each such draw ends the pass twice (about
+	/// 1,070 a frame in Stuntman); the full declared loop removes that but renders other titles
+	/// differently from run to run, so the loop is kept to these draws.
+	bool prefers_declared_loop_for_destination_alpha = false;
 
 	std::string driver_name;
 
@@ -328,15 +355,23 @@ constexpr u32 VULKAN_PUSH_DESCRIPTORS_REQUIRED = 7;
 /// Vulkan device rules keyed on the device's own identity (vendor ID, device name, driver ID,
 /// driverInfo) rather than matched in the driver-bug database. Each keeps the exact condition the
 /// backend has always applied, which is not always the database's: the push-descriptor rule covers
-/// Mali on every driver but malisx2, where the database names Arm's.
+/// Mali on every driver but malisx2 and PanVK, where the database names Arm's.
 struct VulkanDeviceRules
 {
-	/// Mali-G615: timestamp queries never resolve, and the present spin that waits on them stalls.
+	/// Mali-G615: timestamp queries never resolve, so GPU timing is off.
 	bool broken_timestamp_queries = false;
-	/// Mali on a driver whose driverInfo names r44p1: the attachment-feedback-loop layout is not
-	/// used. The rest of the r44p1 workaround is rule vk-arm-r44p1-attachment-self-read.
+	/// The attachment-feedback-loop layout is not used, so the in-pass self-read is spelled as a
+	/// subpass input attachment instead.
+	///   - Mali on a driver whose driverInfo names r44p1. The rest of the r44p1 workaround is rule
+	///     vk-arm-r44p1-attachment-self-read.
+	///   - PowerVR on Imagination's driver, which the database already marks
+	///     BrokenAttachmentFeedbackLoopLayout / DisableAttachmentFeedbackLoopLayout (rule
+	///     vk-powervr-proprietary) without anything acting on it. On that layout every feedback
+	///     barrier samples the attachment through the texture unit, which on a tiler means storing
+	///     the tile first; measured ~0.1 ms per barrier on a Pixel 11 Pro (CXTP-48-1536), ~3500 per
+	///     frame in NFS Underground at Full blending. subpassLoad keeps the read in the tile.
 	bool avoid_feedback_loop_layout = false;
-	/// Mali crashes inside vkCmdPushDescriptorSetKHR. Adreno is trusted with push descriptors on the
+	/// Arm's Mali driver crashes inside vkCmdPushDescriptorSetKHR. Adreno is trusted with push descriptors on the
 	/// Qualcomm driver and Turnip only. malisx2 is exempt when it advertises the extension with
 	/// enough descriptors (exempt_malisx2_push_descriptors).
 	bool avoid_push_descriptors = false;
@@ -360,6 +395,20 @@ struct VulkanDeviceRules
 	/// VULKAN_PUSH_DESCRIPTORS_REQUIRED descriptors. Recorded so a log shows the exemption, not just
 	/// the absence of the avoid.
 	bool exempt_malisx2_push_descriptors = false;
+	/// PowerVR on Imagination's driver: a single-sample subpassLoad of the attachment being written
+	/// is coherent and in primitive order in tile memory, without
+	/// VK_EXT_rasterization_order_attachment_access. The extension cannot be advertised on this
+	/// hardware only because it also promises coherent reads of OTHER samples of a pixel, which IMG
+	/// does not give; ANGLE relies on the single-sample guarantee to expose coherent
+	/// GL_EXT/ARM_shader_framebuffer_fetch on the same driver (vk_renderer.cpp,
+	/// mIsColorFramebufferFetchCoherent). Puts the device on the in-tile fetch road with no per-draw
+	/// barriers. Needs the input-attachment spelling, so it applies only with
+	/// avoid_feedback_loop_layout. Fixes tab -> Disable Framebuffer Fetch returns to the barrier road.
+	bool ordered_input_attachment_read = false;
+	/// Mali, any part and driver: Spin GPU During Readbacks is not run. On a Mali-G57 with malisx2 and
+	/// calibrated timestamps, spin on and off gave the same frame times and CPU time in every scene
+	/// with readbacks (1 to 4 per frame).
+	bool skip_readback_spin = false;
 };
 
 /// A VulkanDeviceRules flag and the name the log and the driver report print it under.
@@ -382,6 +431,8 @@ inline constexpr VulkanDeviceRuleName VULKAN_DEVICE_RULE_NAMES[] = {
 	{"self_read_costs_measured", &VulkanDeviceRules::self_read_costs_measured},
 	{"barrier_road_measured", &VulkanDeviceRules::barrier_road_measured},
 	{"exempt_malisx2_push_descriptors", &VulkanDeviceRules::exempt_malisx2_push_descriptors},
+	{"ordered_input_attachment_read", &VulkanDeviceRules::ordered_input_attachment_read},
+	{"skip_readback_spin", &VulkanDeviceRules::skip_readback_spin},
 };
 static_assert(sizeof(VulkanDeviceRules) == sizeof(VULKAN_DEVICE_RULE_NAMES) / sizeof(VULKAN_DEVICE_RULE_NAMES[0]),
 	"VulkanDeviceRules is all bool flags; every one needs a VULKAN_DEVICE_RULE_NAMES entry");

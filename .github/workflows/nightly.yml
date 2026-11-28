@@ -6,7 +6,7 @@
 # page stays tidy (stable vX.Y.Z releases are never touched).
 #
 # Platform coverage mirrors build-all.yml's guardrail:
-#   * PC arm64 Qt GUI  -> macOS / Linux (4K+16K) / Windows   (blocking for release)
+#   * PC arm64 Qt GUI  -> macOS / Linux / Windows             (blocking for release)
 #   * libretro core     -> RetroArch, linux arm64             (non-blocking, attach-if-present)
 #   * SDL kmsdrm        -> bare-display handhelds, linux arm64 (non-blocking, attach-if-present)
 #   * Android APK       -> sideloadable, debug-key-signed     (non-blocking, attach-if-present)
@@ -130,10 +130,10 @@ jobs:
             echo 'from different nights stay distinguishable after you have downloaded them.'
             echo
             echo "- macOS arm64: macOS-arm64.tar.xz"
-            echo "- Linux arm64: Linux-arm64-4K-pages.AppImage on most distros, or the 16K one on Asahi Linux and other Apple Silicon kernels (run getconf PAGESIZE if unsure)"
+            echo "- Linux arm64: Linux-arm64.AppImage, for 4K, 16K and 64K page kernels alike"
             echo "- Windows arm64: Windows-arm64.zip"
-            echo "- RetroArch on Linux arm64: Linux-arm64-libretro-core.tar.zst, a 4K-page build"
-            echo "- Bare-display kmsdrm handhelds: Linux-arm64-SDL-handheld.tar.zst, a 4K-page build (Rocknix and Batocera run compositors, so use the Qt AppImage there instead)"
+            echo "- RetroArch on Linux arm64: Linux-arm64-libretro-core.tar.zst"
+            echo "- Bare-display kmsdrm handhelds: Linux-arm64-SDL-handheld.tar.zst (Rocknix and Batocera run compositors, so use the Qt AppImage there instead)"
             echo "- Android: Android-arm64.apk (installs as ARMSX2 Nightly, alongside the stable app)"
             echo "- iOS: iOS-arm64.ipa, unsigned, sideload it (installs as ARMSX2 Nightly, alongside the stable app)"
             echo
@@ -169,28 +169,20 @@ jobs:
       artifactPrefixName: "armsx2-macos-arm64"
       fetchTags: true
       sign_and_notarize: true
+      require_notarization: false
     secrets: inherit
 
   pc-linux-arm64:
     name: PC · Linux arm64 (Qt)
     needs: gate
     if: ${{ needs.gate.outputs.proceed == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - pageVariant: "4k"
-            pageSize: "4096"
-            cacheLineSize: "64"
-          - pageVariant: "16k"
-            pageSize: "16384"
-            cacheLineSize: "128"
+    # One AppImage for every Linux arm64 kernel: the page size is read at startup.
     uses: ./.github/workflows/linux_build_qt.yml
     with:
-      jobName: "Linux arm64 (${{ matrix.pageVariant }} pages)"
-      artifactPrefixName: "armsx2-linux-arm64-${{ matrix.pageVariant }}-appimage"
+      jobName: "Linux arm64"
+      artifactPrefixName: "armsx2-linux-arm64-appimage"
       compiler: clang
-      cmakeflags: "-DHOST_PAGE_SIZE=${{ matrix.pageSize }} -DHOST_CACHE_LINE_SIZE=${{ matrix.cacheLineSize }}"
+      cmakeflags: ""
       buildAppImage: true
       fetchTags: true
 
@@ -274,17 +266,14 @@ jobs:
       - name: Install Rust Android target
         run: rustup target add aarch64-linux-android
 
-      # Dual-core (4k + 16k page size) + PGO nightly. A stock `assembleRelease`
-      # ships ONLY the 4k core and cannot load its native core on 16k-page
-      # devices (Android 15+ handhelds). This compiles the core at both page
-      # sizes and merges both .so's into one APK, with PGO=optimize so the
-      # nightly matches release performance. See tools/ci-nightly-dualcore.sh.
-      - name: Build dual-core (4k + 16k) + PGO APK
+      # PGO nightly: PGO=optimize so the nightly matches release performance,
+      # then rotation signing. See tools/ci-nightly.sh.
+      - name: Build PGO APK
         env:
           FLAVOR: Github
           # Separate package + label so nightly installs BESIDE stable com.armsx2 instead of
           # replacing it. This is also what keeps the nightly's in-app updater on the nightly
-          # channel: the app is built with -Parmsx2.channel=nightly (see ci-nightly-dualcore.sh).
+          # channel: the app is built with -Parmsx2.channel=nightly (see ci-nightly.sh).
           APK_ID: com.armsx2.nightly
           # Version identity comes from the gate job, which has full history + tags. Do NOT
           # recompute here: this job checks out one commit with no tags, and the old inline
@@ -314,14 +303,13 @@ jobs:
             export ROTATION_RELEASE_KS="$RUNNER_TEMP/release.jks"
             export ROTATION_LINEAGE="$RUNNER_TEMP/lineage.bin"
           fi
-          bash tools/ci-nightly-dualcore.sh
+          bash tools/ci-nightly.sh
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
           name: armsx2-android-arm64
-          # ONLY the merged dual-core APK — not the intermediate single-core bases —
-          # so the publish job attaches exactly one APK to the release.
+          # ONLY the signed APK, so the publish job attaches exactly one APK to the release.
           path: platforms/android/app/build/outputs/apk/nightly/*.apk
           if-no-files-found: warn
 
@@ -331,7 +319,7 @@ jobs:
     needs: gate
     if: ${{ needs.gate.outputs.proceed == 'true' }}
     continue-on-error: true
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
       - name: Select Xcode
@@ -341,6 +329,42 @@ jobs:
       # support off and the app hides Shaders, while the build still passes.
       - name: Install Rust iOS target
         run: rustup target add aarch64-apple-ios
+
+      # The core is cached by committed content and saved before the client identity is
+      # written, so no cache or key holds it.
+      - name: Install Ninja
+        run: brew install ninja
+
+      # The runner image is in the key because the precompiled header records the mtime of every
+      # SDK header it read, and each macOS image installs the SDK with its own mtimes. A core
+      # built on one image fails to compile on the other ("has been modified since the
+      # precompiled header was built").
+      - name: Compute the core cache key
+        id: core-key
+        run: echo "key=ios-core-device-$({ xcodebuild -version; echo "${ImageOS:-}-${ImageVersion:-}"; cmake --version | head -1; ninja --version; rustc --version; git rev-parse HEAD:pcsx2 HEAD:common HEAD:3rdparty HEAD:cmake HEAD:bin/resources/shaders HEAD:platforms/android/app/src/main/cpp/3rdparty HEAD:platforms/ios/CMakeLists.txt HEAD:platforms/ios/cmake HEAD:platforms/ios/3rdparty HEAD:platforms/ios/patches HEAD:platforms/ios/scripts/build-ios-core.sh; } | shasum | cut -c1-40)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the prebuilt core
+        id: core-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: platforms/ios/build/core-device
+          key: ${{ steps.core-key.outputs.key }}
+
+      # A restored core is older than a fresh checkout, so Ninja would rebuild all of it. The
+      # checkout is aged on a miss too, since a precompiled header rejects any header whose
+      # mtime differs from the one it was built against.
+      - name: Age the checkout behind the prebuilt core
+        run: find . -path ./.git -prune -o -path ./platforms/ios/build -prune -o -exec touch -h -t 200001010000 {} +
+
+      - name: Build the prebuilt core
+        run: platforms/ios/scripts/build-ios-core.sh device
+
+      - name: Save the prebuilt core
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: platforms/ios/build/core-device
+          key: ${{ steps.core-key.outputs.key }}
 
       # RetroAchievements grants hardcore by the client name and version in the user agent,
       # which pcsx2/Host.cpp reads from a gitignored header. Set the IOS_RA_UA_VERSION secret
@@ -364,13 +388,13 @@ jobs:
           IOS_RA_UA_VERSION: ${{ secrets.IOS_RA_UA_VERSION }}
         run: >
           bash .github/workflows/scripts/common/verify-ra-ua-agent.sh
-          platforms/ios/build-ios-xcode/Release-iphoneos/ARMSX2iOS.app/ARMSX2iOS
+          platforms/ios/build/device/Release-iphoneos/ARMSX2iOS.app/ARMSX2iOS
 
       - name: Upload IPA
         uses: actions/upload-artifact@v7
         with:
           name: armsx2-ios-arm64
-          path: platforms/ios/build-ios-xcode/ARMSX2-iOS-unsigned.ipa
+          path: platforms/ios/build/device/ARMSX2-iOS-unsigned.ipa
           if-no-files-found: warn
 
   # ---- publish: gather artifacts -> dated pre-release --------------------
@@ -380,10 +404,14 @@ jobs:
     # Run as long as the PC guardrail passed, even if Android failed (its APK is
     # then simply absent). `!cancelled()` disables the implicit "all needs must
     # succeed" gate so we can require only the PC jobs explicitly.
+    # macOS may also be 'cancelled': GitHub cancels a job it finds no macOS arm64
+    # runner for (capacity shortages on the hosted pool), and that should not hold
+    # back the other platforms; the nightly then ships without the macOS asset.
+    # A macOS build that ran and failed is still fatal.
     # NOTE: must be a single-line ${{ }} with nothing around it -- a folded/multi-line
     # scalar leaves extra characters (a newline) around the expression, which GitHub
     # then treats as a truthy string and the guard is silently bypassed.
-    if: ${{ !cancelled() && needs.gate.outputs.proceed == 'true' && needs.pc-macos-arm64.result == 'success' && needs.pc-linux-arm64.result == 'success' && needs.pc-windows-arm64.result == 'success' }}
+    if: ${{ !cancelled() && needs.gate.outputs.proceed == 'true' && (needs.pc-macos-arm64.result == 'success' || needs.pc-macos-arm64.result == 'cancelled') && needs.pc-linux-arm64.result == 'success' && needs.pc-windows-arm64.result == 'success' }}
     runs-on: ubuntu-latest
     # Job-level so the Discord step's `if: env.HOOK != ''` guard can see it.
     env:
@@ -424,8 +452,7 @@ jobs:
           }
 
           grab 'dl/*-macos-*/*'  '*.tar.xz'   'macOS-arm64.tar.xz'
-          grab 'dl/*-4k-*/*'     '*.AppImage' 'Linux-arm64-4K-pages.AppImage'
-          grab 'dl/*-16k-*/*'    '*.AppImage' 'Linux-arm64-16K-pages.AppImage'
+          grab 'dl/*-linux-arm64-appimage-*/*' '*.AppImage' 'Linux-arm64.AppImage'
           grab 'dl/*-libretro-*/*' '*.tar.zst' 'Linux-arm64-libretro-core.tar.zst'
           grab 'dl/*-sdl-*/*'    '*.tar.zst'  'Linux-arm64-SDL-handheld.tar.zst'
           grab 'dl/*-android-*/*' '*.apk'     'Android-arm64.apk'

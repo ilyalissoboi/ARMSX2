@@ -7,6 +7,9 @@
 #include "Host.h"
 #include "R3000A.h"
 #include "arm64/BaseblockEx-arm64.h"
+#include "arm64/BlockLut-arm64.h"
+#include "arm64/RecCrashReport-arm64.h"
+#include "arm64/RecErrorReport-arm64.h"
 #include "R5900OpcodeTables.h"
 #include "IopBios.h"
 #include "IopHw.h"
@@ -23,6 +26,8 @@
 #include "common/FastJmp.h"
 #include "common/HeapArray.h"
 #include "common/Perf.h"
+
+#include <deque>
 
 namespace a64 = vixl::aarch64;
 
@@ -44,6 +49,9 @@ static BASEBLOCK* recROM2 = nullptr;
 static Arm64BaseBlocks recBlocks;
 static u8* recPtr = nullptr;
 static u8* recPtrEnd = nullptr;
+// Where blocks start: the dispatchers and stubs recResetIOP generates come
+// first. For the crash post-mortem.
+static u8* s_blocksStart = nullptr;
 u32 psxpc;
 int psxbranch;
 u32 g_iopCyclePenalty;
@@ -76,8 +84,14 @@ void psxRecompileNextInstruction(bool delayslot, bool swapped_delayslot);
 extern void (*rpsxBSC[64])();
 void rpsxpropBSC(EEINST* prev, EEINST* pinst);
 
-static void iopClearRecLUT(BASEBLOCK* base, int count);
-static void iopRecError(int err);
+// iopRecError's codes.
+enum IopRecErrorCode : u32
+{
+	kIopRecErrorUnmappedPage = 0,
+	kIopRecErrorUnalignedJump = 1, // jump_pc and jump_rs are the jump's; its target is in psxRegs.pc
+	kIopRecErrorUnalignedEntry = 2, // the pc was unaligned at slice entry; the others are unused
+};
+static void iopRecError(u32 err, u32 jump_pc, u32 jump_rs);
 
 #define PSX_GETBLOCK(x) PC_GETBLOCK_(x, psxRecLUT)
 
@@ -87,13 +101,41 @@ static void iopRecError(int err);
 			4)
 
 // LUT page management — same as x86 (architecture-independent)
-static DynamicHeapArray<BASEBLOCK, 4096> recLutReserve;
+static BlockLut recLutReserve;
 static DynamicHeapArray<BASEBLOCK, 4096> recLutUnmapped;
 static size_t recLutEntries = 0;
 static bool extraRam = false;
 
 // Constant pool for the IOP recompiler
 static ArmConstantPool s_iopConstantPool;
+
+// Memory <- RIOPCYC/RIOPEE. Clobbers x9. `scratch` is the register used for iopNextEventCycle.
+static void iopEmitSpill(const a64::Register& scratch = a64::x9)
+{
+	armAsm->Ldr(scratch, armPsxRegMem(&psxRegs.iopNextEventCycle));
+	armAsm->Add(scratch, scratch, RIOPCYC);
+	armAsm->Str(scratch, armPsxRegMem(&psxRegs.cycle));
+	armAsm->Str(RIOPEE, armPsxRegMem(&psxRegs.iopCycleEE));
+}
+
+// RIOPCYC/RIOPEE <- memory. Clobbers x9, x10.
+static void iopEmitReload()
+{
+	armAsm->Ldr(a64::x9, armPsxRegMem(&psxRegs.cycle));
+	armAsm->Ldr(a64::x10, armPsxRegMem(&psxRegs.iopNextEventCycle));
+	armAsm->Sub(RIOPCYC, a64::x9, a64::x10);
+	armAsm->Ldr(RIOPEE, armPsxRegMem(&psxRegs.iopCycleEE));
+}
+
+void psxEmitSpill()
+{
+	armEmitCall(g_iopSpillStub);
+}
+
+void psxEmitReload()
+{
+	armEmitCall(g_iopReloadStub);
+}
 
 // =====================================================================================================
 //  Dynamically Compiled Dispatchers - R3000A ARM64
@@ -104,7 +146,11 @@ static void iopRecRecompile(u32 startpc);
 static const void* iopDispatcherReg = nullptr;
 static const void* iopJITCompile = nullptr;
 static const void* iopEnterRecompiledCode = nullptr;
-static const void* iopExitRecompiledCode = nullptr;
+static const void* iopExitRecompiledCode = nullptr;        // spills RIOPCYC/RIOPEE, then leaves
+static const void* iopExitRecompiledCodeSpilled = nullptr; // memory is already current
+const void* g_iopSpillStub = nullptr;
+const void* g_iopReloadStub = nullptr;
+const void* g_iopEventStub = nullptr;
 static const void* iopUnmappedRecLUTPage = nullptr;
 
 // ARM64 dispatcher: Load PC → two-level LUT lookup → jump to block
@@ -162,25 +208,56 @@ static const void* _DynGen_JITCompile()
 	return retval;
 }
 
+// The callee-saved registers IOP code and its stubs write: the clocks (x19, x20), the psxRegs
+// pointer (x21), the pool's x26-x28, and the frame pointer / link register. Nothing the IOP rec
+// emits touches x22-x25 (the EE recompiler's pins), so they are left alone: armBeginStackFrame
+// saves all of x19-x28, which is two stores and two loads more per slice.
+static void iopBeginStackFrame()
+{
+	armAsm->Sub(a64::sp, a64::sp, 80);
+	armAsm->Stp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 0));
+	armAsm->Stp(a64::x21, a64::x26, a64::MemOperand(a64::sp, 16));
+	armAsm->Stp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 32));
+	armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 48));
+}
+
+static void iopEndStackFrame()
+{
+	armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp, 48));
+	armAsm->Ldp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 32));
+	armAsm->Ldp(a64::x21, a64::x26, a64::MemOperand(a64::sp, 16));
+	armAsm->Ldp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 0));
+	armAsm->Add(a64::sp, a64::sp, 80);
+}
+
 // Entry point called from C code — sets up stack frame, enters dispatcher loop
 static const void* _DynGen_EnterRecompiledCode()
 {
 	u8* retval = armGetCurrentCodePointer();
 
+	// The pool must stay inside the registers the frame saves.
+	// (Of the callee-saved registers the pool may hold only x26-x28.)
+	pxAssertRel((_iopAllocatableMask() & (0xFFFu << 19)) == (7u << 26), "IOP register pool reaches a callee-saved register its frame does not save");
+
 	// Save callee-saved registers and set up stack frame
-	armBeginStackFrame(false);
+	iopBeginStackFrame();
 
 	// Pin &psxRegs into RPSXSTATE for the duration of IOP JIT execution. Like
 	// EE's RSTATE, this turns "armMoveAddressToReg(scratch, &psxRegs.X); ldr"
 	// into a single ldr [RPSXSTATE, #off]. Callee-saved across all C calls.
 	armMoveAddressToReg(RPSXSTATE, &psxRegs);
 
+	// The clocks go into their registers for the duration (see RIOPCYC).
+	iopEmitReload();
+
 	// Jump into the dispatcher
 	armEmitJmp(iopDispatcherReg);
 
-	// Exit point — restore callee-saved registers and return
+	// Exit point — hand the clocks back to memory, restore callee-saved registers and return
 	iopExitRecompiledCode = armGetCurrentCodePointer();
-	armEndStackFrame(false);
+	iopEmitSpill();
+	iopExitRecompiledCodeSpilled = armGetCurrentCodePointer();
+	iopEndStackFrame();
 	armAsm->Ret();
 
 	return retval;
@@ -223,7 +300,7 @@ static const void* _DynGen_EnterRecompiledCode()
 // aliases and keeps such a block dispatchable from every mirror. Collapsing
 // the whole domain (cross-alias SMC pinned in iop_smc_tests.cpp) closed that.
 //
-// Anything else tail-jumps to the C handler, which returns to the store site.
+// Anything else calls the C handler, with the IOP clocks made current around it.
 //
 // Regenerated on every recResetIOP, so the baked ExposedIopRam mask and RAM
 // base track extra-memory-mode flips (which discard all blocks).
@@ -271,14 +348,93 @@ static const void* _DynGen_StoreStub(int size)
 	armAsm->Add(a64::sp, a64::sp, 16);
 	armAsm->Ret();
 
-	// Hw/unmapped target: tail-jump to C, which returns to the store site.
+	// Hw/unmapped target: a device may read or move the IOP clocks, so memory is
+	// made current around the call (the spill stub keeps w0/w1).
 	armAsm->Bind(&slowPath);
+	armAsm->Sub(a64::sp, a64::sp, 16);
+	armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp));
+	armEmitCall(g_iopSpillStub);
 	switch (size)
 	{
-		case 8:  armEmitJmp((void*)iopMemWrite8);  break;
-		case 16: armEmitJmp((void*)iopMemWrite16); break;
-		case 32: armEmitJmp((void*)iopMemWrite32); break;
+		case 8:  armEmitCall((void*)iopMemWrite8);  break;
+		case 16: armEmitCall((void*)iopMemWrite16); break;
+		case 32: armEmitCall((void*)iopMemWrite32); break;
 	}
+	armEmitCall(g_iopReloadStub);
+	armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp));
+	armAsm->Add(a64::sp, a64::sp, 16);
+	armAsm->Ret();
+
+	return retval;
+}
+
+// Slow path of the inline RAM-load fast path (psxEmitRamLoad), one stub per
+// access kind. It is the C call a load makes when its address is not RAM, made
+// from a cold site out of line, with the register allocator's state live in
+// the caller-saved pool registers -- so unlike a C call at a flushed site, it
+// has to give every one of them back.
+//
+// Calling convention: w8 = guest address; returns the loaded value, sign or
+// zero extended for the access, in w9. Preserves x0-x7, x11-x15 and lr (every
+// caller-saved register the IOP pool can hold a guest value in; x26-x28 are
+// callee-saved and survive the C call by themselves) and x19-x28. Clobbers
+// x8, x9, x10, x16, x17 and the flags, none of which the allocator uses. The IOP
+// clocks are made current in memory for the call and taken back after (RIOPCYC).
+//
+// Cost does not matter here: this runs for the few percent of loads that are
+// not RAM (interrupt controller, SPU2 and DMA registers, ROM).
+const void* g_iopLoadColdStub[5] = {};
+
+static const void* _DynGen_LoadColdStub(IopLoadKind kind)
+{
+	u8* retval = armGetCurrentCodePointer();
+
+	// Seven pairs, 112 bytes: keeps sp 16-byte aligned for the C call.
+	armAsm->Stp(a64::x0, a64::x1, a64::MemOperand(a64::sp, -112, a64::PreIndex));
+	armAsm->Stp(a64::x2, a64::x3, a64::MemOperand(a64::sp, 16));
+	armAsm->Stp(a64::x4, a64::x5, a64::MemOperand(a64::sp, 32));
+	armAsm->Stp(a64::x6, a64::x7, a64::MemOperand(a64::sp, 48));
+	armAsm->Stp(a64::x11, a64::x12, a64::MemOperand(a64::sp, 64));
+	armAsm->Stp(a64::x13, a64::x14, a64::MemOperand(a64::sp, 80));
+	armAsm->Stp(a64::x15, a64::lr, a64::MemOperand(a64::sp, 96));
+
+	// A device may read or move the IOP clocks (the spill stub keeps w8).
+	armEmitCall(g_iopSpillStub);
+	armAsm->Mov(a64::w0, a64::w8);
+	switch (kind)
+	{
+		case IopLoadKind::LB:
+		case IopLoadKind::LBU:
+			armEmitCall((void*)iopMemRead8);
+			break;
+		case IopLoadKind::LH:
+		case IopLoadKind::LHU:
+			armEmitCall((void*)iopMemRead16);
+			break;
+		case IopLoadKind::LW:
+			armEmitCall((void*)iopMemRead32);
+			break;
+	}
+	armEmitCall(g_iopReloadStub); // keeps w0
+
+	// The C functions return a u8/u16 whose upper register bits are not defined.
+	switch (kind)
+	{
+		case IopLoadKind::LB:  armAsm->Sxtb(a64::w9, a64::w0); break;
+		case IopLoadKind::LBU: armAsm->Uxtb(a64::w9, a64::w0); break;
+		case IopLoadKind::LH:  armAsm->Sxth(a64::w9, a64::w0); break;
+		case IopLoadKind::LHU: armAsm->Uxth(a64::w9, a64::w0); break;
+		case IopLoadKind::LW:  armAsm->Mov(a64::w9, a64::w0);  break;
+	}
+
+	armAsm->Ldp(a64::x15, a64::lr, a64::MemOperand(a64::sp, 96));
+	armAsm->Ldp(a64::x13, a64::x14, a64::MemOperand(a64::sp, 80));
+	armAsm->Ldp(a64::x11, a64::x12, a64::MemOperand(a64::sp, 64));
+	armAsm->Ldp(a64::x6, a64::x7, a64::MemOperand(a64::sp, 48));
+	armAsm->Ldp(a64::x4, a64::x5, a64::MemOperand(a64::sp, 32));
+	armAsm->Ldp(a64::x2, a64::x3, a64::MemOperand(a64::sp, 16));
+	armAsm->Ldp(a64::x0, a64::x1, a64::MemOperand(a64::sp, 112, a64::PostIndex));
+	armAsm->Ret();
 
 	return retval;
 }
@@ -288,10 +444,44 @@ static const void* _DynGen_UnmappedRecLUTPage()
 {
 	u8* retval = armGetCurrentCodePointer();
 
-	armAsm->Mov(RWARG1, 0);
+	// Memory current first, for the clock iopRecError logs.
+	iopEmitSpill();
+	armAsm->Mov(RWARG1, kIopRecErrorUnmappedPage);
 	armEmitCall((void*)iopRecError);
-	armEmitJmp(iopExitRecompiledCode);
+	armEmitJmp(iopExitRecompiledCodeSpilled);
 
+	return retval;
+}
+
+static const void* _DynGen_SpillStub()
+{
+	u8* retval = armGetCurrentCodePointer();
+	iopEmitSpill();
+	armAsm->Ret();
+	return retval;
+}
+
+static const void* _DynGen_ReloadStub()
+{
+	u8* retval = armGetCurrentCodePointer();
+	iopEmitReload();
+	armAsm->Ret();
+	return retval;
+}
+
+// What a block end does when the event test is due: memory current, iopEventTest(),
+// registers back. Reached by BL from a cold site.
+static const void* _DynGen_EventStub()
+{
+	u8* retval = armGetCurrentCodePointer();
+	armAsm->Sub(a64::sp, a64::sp, 16);
+	armAsm->Stp(a64::x29, a64::lr, a64::MemOperand(a64::sp));
+	iopEmitSpill();
+	armEmitCall((void*)iopEventTest);
+	iopEmitReload();
+	armAsm->Ldp(a64::x29, a64::lr, a64::MemOperand(a64::sp));
+	armAsm->Add(a64::sp, a64::sp, 16);
+	armAsm->Ret();
 	return retval;
 }
 
@@ -300,13 +490,22 @@ static void _DynGen_Dispatchers()
 {
 	const u8* start = armGetCurrentCodePointer();
 
+	g_iopSpillStub = _DynGen_SpillStub();
+	g_iopReloadStub = _DynGen_ReloadStub();
 	iopDispatcherReg = _DynGen_DispatcherReg();
 	iopJITCompile = _DynGen_JITCompile();
 	iopEnterRecompiledCode = _DynGen_EnterRecompiledCode();
 	iopUnmappedRecLUTPage = _DynGen_UnmappedRecLUTPage();
+	g_iopEventStub = _DynGen_EventStub();
 	g_iopStoreStub[0] = _DynGen_StoreStub(8);
 	g_iopStoreStub[1] = _DynGen_StoreStub(16);
 	g_iopStoreStub[2] = _DynGen_StoreStub(32);
+	// The load cold stub saves a fixed register set (x0-x7, x11-x15); it is only
+	// correct while that is the caller-saved half of the IOP pool.
+	pxAssertRel((_iopAllocatableMask() & ((1u << 19) - 1)) == 0xf8ffu,
+		"IOP load cold stub: caller-saved allocator pool changed");
+	for (int k = 0; k < 5; k++)
+		g_iopLoadColdStub[k] = _DynGen_LoadColdStub(static_cast<IopLoadKind>(k));
 
 	// Block linker: stale / not-yet-compiled link sites divert to
 	// iopDispatcherReg — re-dispatch from the pc the site's tail already
@@ -319,22 +518,174 @@ static void _DynGen_Dispatchers()
 	Perf::any.Register(start, static_cast<u32>(armGetCurrentCodePointer() - start), "IOP Dispatcher");
 }
 
-static void iopRecError(int err)
+static void iopRecError(u32 err, u32 jump_pc, u32 jump_rs)
 {
-	switch (err)
+	if (err == kIopRecErrorUnmappedPage)
 	{
-		case 0:
-			Host::ReportErrorAsync("R3000A Exception",
-				fmt::format("Unrecognized opcode (PC: 0x{:08x})", psxRegs.pc));
-			break;
-
-		case 1:
-			Host::ReportErrorAsync("R3000A Exception",
-				fmt::format("Jump to unaligned address (PC: 0x{:08x})", psxRegs.pc));
-			break;
+		Host::ReportErrorAsync("R3000A Exception",
+			fmt::format("Jump to unmapped recLUT page (PC: 0x{:08x})", psxRegs.pc));
+		RecErrorReport::LogIop(RecErrorReport::Kind::UnmappedPage, std::nullopt);
+	}
+	else
+	{
+		Host::ReportErrorAsync("R3000A Exception",
+			fmt::format("Jump to unaligned address (PC: 0x{:08x})", psxRegs.pc));
+		std::optional<RecErrorReport::Jump> jump;
+		if (err == kIopRecErrorUnalignedJump)
+			jump = RecErrorReport::Jump{jump_pc, jump_rs, psxRegs.pc};
+		RecErrorReport::LogIop(RecErrorReport::Kind::UnalignedJump, jump);
 	}
 
 	EeBridge::RequestPause();
+}
+
+// =====================================================================================================
+//  Inline RAM-load fast path
+// =====================================================================================================
+//
+// A load is
+//
+//     [add w8, base, #imm]            only when imm != 0
+//     tst  addr, #0x1f800000
+//     b.ne cold                       out of line, at the end of the block
+//     and  w9, addr, #ram_mask
+//     adrp x17, iopMem->Main
+//     ldr[s]{b,h}/ldr dst, [x17, x9]
+//   resume:
+//
+// with the routing the store stub derives (see _DynGen_StoreStub): bits 23-28
+// clear selects every RAM mirror of every segment, and the byte read is
+// Main[addr & (ExposedIopRam-1)], the byte iopMemRead* reads. CP0 Status.IsC is
+// not consulted, as in iopMemRead*. The register allocator is not touched, so
+// the guest registers around the load stay in their host registers; that is
+// what a flush before the call cost, on top of the call.
+//
+// The cold site moves the address to w8, calls the kind's cold stub (which
+// gives every pool register back) and moves w9 to dst. It runs for the few
+// percent of loads that are not RAM.
+
+namespace
+{
+struct IopLoadColdSite
+{
+	a64::Label cold;
+	a64::Label resume;
+	IopLoadKind kind;
+	int addr_code; // host register holding the address, or 8 when w8 already does
+	int dst_code;
+};
+
+// Deque, not vector: a vixl Label is referenced by address from the code it was
+// used in, and must not move.
+std::deque<IopLoadColdSite> s_loadColdSites;
+} // namespace
+
+static void iopEmitLoadInstr(IopLoadKind kind, const a64::Register& dst, const a64::MemOperand& mem)
+{
+	switch (kind)
+	{
+		case IopLoadKind::LB:  armAsm->Ldrsb(dst, mem); break;
+		case IopLoadKind::LBU: armAsm->Ldrb(dst, mem);  break;
+		case IopLoadKind::LH:  armAsm->Ldrsh(dst, mem); break;
+		case IopLoadKind::LHU: armAsm->Ldrh(dst, mem);  break;
+		case IopLoadKind::LW:  armAsm->Ldr(dst, mem);   break;
+	}
+}
+
+void psxEmitRamLoad(IopLoadKind kind, const a64::Register& dst, const a64::Register& base, s32 imm)
+{
+	pxAssert(dst.IsW() && base.IsW());
+	const u32 ram_mask = Ps2MemSize::ExposedIopRam - 1;
+
+	// The address is formed in w8 when there is an offset to add, else it is the
+	// base register itself. Either way it is still intact at the branch to the
+	// cold site, even when dst is the base register.
+	a64::Register addr = base;
+	if (imm != 0)
+	{
+		armAsm->Add(RWSCRATCH, base, static_cast<s64>(imm));
+		addr = RWSCRATCH;
+	}
+
+	IopLoadColdSite& site = s_loadColdSites.emplace_back();
+	site.kind = kind;
+	site.addr_code = addr.GetCode();
+	site.dst_code = dst.GetCode();
+
+	armAsm->Tst(addr, 0x1f800000);
+	armAsm->B(&site.cold, a64::ne);
+	armAsm->And(a64::w9, addr, ram_mask);
+	armMoveAddressToReg(RSCRATCHADDR, iopMem->Main);
+	iopEmitLoadInstr(kind, dst, a64::MemOperand(RSCRATCHADDR, a64::x9));
+	armAsm->Bind(&site.resume);
+}
+
+void psxEmitConstLoad(IopLoadKind kind, const a64::Register& dst, u32 addr)
+{
+	pxAssert(dst.IsW());
+	if ((addr & 0x1f800000) == 0)
+	{
+		const u32 ram_mask = Ps2MemSize::ExposedIopRam - 1;
+		armMoveAddressToReg(RSCRATCHADDR, iopMem->Main + (addr & ram_mask));
+		iopEmitLoadInstr(kind, dst, a64::MemOperand(RSCRATCHADDR));
+		return;
+	}
+
+	armAsm->Mov(RWSCRATCH, addr);
+	armEmitCall(g_iopLoadColdStub[static_cast<int>(kind)]);
+	armAsm->Mov(dst, a64::w9);
+}
+
+// A block end whose event test is due: out of line, so the common case (nothing due)
+// falls through to the link branch. newpc is the pc the block ends on, or
+// 0xffffffff when it ends by a register jump; the stub returns with the clocks
+// reloaded and the dispatcher takes over if the event test moved pc.
+namespace
+{
+struct IopEventColdSite
+{
+	a64::Label cold;
+	a64::Label resume;
+	u32 newpc;
+};
+std::deque<IopEventColdSite> s_eventColdSites;
+} // namespace
+
+// Emits the branch to a new cold site and binds the site's resume label here.
+static void iopEmitEventCheck(u32 newpc)
+{
+	IopEventColdSite& site = s_eventColdSites.emplace_back();
+	site.newpc = newpc;
+	armAsm->Tbz(RIOPCYC, 63, &site.cold); // cycle - iopNextEventCycle >= 0: due
+	armAsm->Bind(&site.resume);
+}
+
+void psxEmitColdSites()
+{
+	for (IopLoadColdSite& site : s_loadColdSites)
+	{
+		armAsm->Bind(&site.cold);
+		if (site.addr_code != RWSCRATCH.GetCode())
+			armAsm->Mov(RWSCRATCH, a64::Register(site.addr_code, a64::kWRegSize));
+		armEmitCall(g_iopLoadColdStub[static_cast<int>(site.kind)]);
+		armAsm->Mov(a64::Register(site.dst_code, a64::kWRegSize), a64::w9);
+		armAsm->B(&site.resume);
+	}
+	s_loadColdSites.clear();
+
+	for (IopEventColdSite& site : s_eventColdSites)
+	{
+		armAsm->Bind(&site.cold);
+		armEmitCall(g_iopEventStub);
+		if (site.newpc != 0xffffffff)
+		{
+			armAsm->Ldr(RWSCRATCH, armPsxRegMem(&psxRegs.pc));
+			armAsm->Cmp(RWSCRATCH, site.newpc);
+			armEmitCondBranch(a64::ne, iopDispatcherReg);
+		}
+		armAsm->B(&site.resume);
+	}
+	s_eventColdSites.clear();
 }
 
 // =====================================================================================================
@@ -490,7 +841,9 @@ void psxRecompileIrxImport()
 	armAsm->Str(RWSCRATCH, armPsxRegMem(&psxRegs.pc));
 
 	_psxFlushCall(FLUSH_NODESTROY);
+	psxEmitSpill();
 	armEmitCall(reinterpret_cast<const void*>(hle));
+	psxEmitReload();
 
 	// HLE handled it (returned non-zero) → it set psxRegs.pc; re-dispatch.
 	armEmitCbnz(a64::w0, iopDispatcherReg);
@@ -500,7 +853,7 @@ void psxRecompileIrxImport()
 //  Branch handling
 // =====================================================================================================
 
-void psxSetBranchReg()
+void psxSetBranchReg(u32 jump_pc, u32 jump_rs)
 {
 	psxbranch = 1;
 
@@ -524,10 +877,15 @@ void psxSetBranchReg()
 
 	armEmitJmp(iopDispatcherReg);
 
+	// Memory current first, for the clock iopRecError logs. The target it
+	// reports is the one stored to psxRegs.pc above.
 	armAsm->Bind(&unaligned);
-	armAsm->Mov(RWARG1, 1);
+	iopEmitSpill();
+	armAsm->Mov(a64::w1, jump_pc);
+	armAsm->Mov(a64::w2, jump_rs);
+	armAsm->Mov(RWARG1, kIopRecErrorUnalignedJump);
 	armEmitCall((void*)iopRecError);
-	armEmitJmp(iopExitRecompiledCode);
+	armEmitJmp(iopExitRecompiledCodeSpilled);
 }
 
 void psxSetBranchImm(u32 imm)
@@ -565,11 +923,64 @@ static __fi u32 psxScaleBlockCycles()
 	return s_psxBlockCycles;
 }
 
-// Contract: leaves the new iopCycleEE value in RWSCRATCH, and the flags of the
-// subtraction that produced it, so a caller's timeslice exit is a bare b.le
-// with nothing between. Must not clobber x2 (the caller's freshly-stored
-// psxRegs.cycle, still live for the event check).
-static void iPsxAddEECycles(u32 blockCycles)
+// A block end's clock accounting in the pinned registers (RIOPCYC, RIOPEE):
+//   cycle += blockCycles
+//   iopCycleEE -= blockCycles scaled to EE cycles, flags set by the subtraction
+//   when set_flags (so a caller's timeslice exit is a bare b.le)
+// Clobbers x9 and, in PS1 mode, x0, x1, x3 and w8.
+static void iPsxAddCycles(u32 blockCycles, bool set_flags)
+{
+	if (blockCycles < 4096)
+		armAsm->Add(RIOPCYC, RIOPCYC, blockCycles);
+	else
+	{
+		armAsm->Mov(a64::x9, static_cast<u64>(blockCycles));
+		armAsm->Add(RIOPCYC, RIOPCYC, a64::x9);
+	}
+
+	if (!(psxHu32(HW_ICFG) & (1 << 3))) [[likely]]
+	{
+		// PS2 mode: flat 1:8 IOP:EE ratio. Subtract cycles * 8 from iopCycleEE.
+		if (blockCycles * 8 < 4096)
+		{
+			if (set_flags)
+				armAsm->Subs(RIOPEE, RIOPEE, blockCycles * 8);
+			else
+				armAsm->Sub(RIOPEE, RIOPEE, blockCycles * 8);
+		}
+		else
+		{
+			armAsm->Mov(a64::w9, blockCycles * 8);
+			if (set_flags)
+				armAsm->Subs(RIOPEE, RIOPEE, a64::w9);
+			else
+				armAsm->Sub(RIOPEE, RIOPEE, a64::w9);
+		}
+		return;
+	}
+
+	// PS1 backwards-compat mode: see iPsxAddEECyclesMem.
+	const u32 cnum = 1280;  // PS2CLK / F
+	const u32 cdenom = 147; // PSXCLK / F
+	armAsm->Mov(a64::w0, blockCycles * cnum);
+	armAsm->Ldr(RWSCRATCH, armPsxRegMem(&psxRegs.iopCycleEECarry));
+	armAsm->Add(a64::w0, a64::w0, RWSCRATCH);
+	armAsm->Mov(a64::w1, cdenom);
+	armAsm->Udiv(a64::w3, a64::w0, a64::w1);
+	armAsm->Msub(a64::w1, a64::w3, a64::w1, a64::w0);
+	armAsm->Str(a64::w1, armPsxRegMem(&psxRegs.iopCycleEECarry));
+	if (set_flags)
+		armAsm->Subs(RIOPEE, RIOPEE, a64::w3);
+	else
+		armAsm->Sub(RIOPEE, RIOPEE, a64::w3);
+}
+
+// The same accounting on the memory copies of the clocks, for the wait-loop
+// fast-forward (its arithmetic is on psxRegs.cycle directly). The caller has
+// spilled. Contract: leaves the new iopCycleEE value in RWSCRATCH, and the
+// flags of the subtraction that produced it, so a caller's timeslice exit is a
+// bare b.le with nothing between.
+static void iPsxAddEECyclesMem(u32 blockCycles)
 {
 	if (!(psxHu32(HW_ICFG) & (1 << 3))) [[likely]]
 	{
@@ -631,6 +1042,10 @@ static void iPsxBranchTest(u32 newpc, u32 cpuBranch)
 		// clamped to iopNextEventCycle. Matches x86 iR3000A.cpp:1179.
 		// new_cycle = old_cycle + (iopCycleEE + 7) / 8
 		// new_cycle = min(new_cycle, iopNextEventCycle)
+		//
+		// This arm works on the memory copies of the clocks: they are spilled
+		// first, and taken back after the event test.
+		psxEmitSpill();
 		armAsm->Ldr(a64::x2, armPsxRegMem(&psxRegs.cycle));   // x2 = old cycle
 		armAsm->Mov(a64::x4, a64::x2);                        // x4 = old cycle (saved)
 
@@ -659,12 +1074,13 @@ static void iPsxBranchTest(u32 newpc, u32 cpuBranch)
 		armAsm->Lsl(a64::w0, a64::w0, 3);
 
 		// Subtract consumed cycles from iopCycleEE
-		iPsxAddEECycles(0xFFFFFFFF); // uses w0 as the cycle count
+		iPsxAddEECyclesMem(0xFFFFFFFF); // uses w0 as the cycle count
 
-		armEmitCondBranch(a64::le, iopExitRecompiledCode);
+		armEmitCondBranch(a64::le, iopExitRecompiledCodeSpilled);
 
 		// Call event test
 		armEmitCall((void*)iopEventTest);
+		psxEmitReload();
 
 		if (newpc != 0xffffffff)
 		{
@@ -675,40 +1091,11 @@ static void iPsxBranchTest(u32 newpc, u32 cpuBranch)
 	}
 	else
 	{
-		// Normal path: add block cycles and check events
-		armAsm->Ldr(a64::x2, armPsxRegMem(&psxRegs.cycle));
-		if (blockCycles < 4096)
-			armAsm->Add(a64::x2, a64::x2, blockCycles);
-		else
-		{
-			armAsm->Mov(a64::x3, static_cast<u64>(blockCycles));
-			armAsm->Add(a64::x2, a64::x2, a64::x3);
-		}
-		armAsm->Str(a64::x2, armPsxRegMem(&psxRegs.cycle));
-
-		// Subtract from iopCycleEE — exit if <= 0
-		iPsxAddEECycles(blockCycles);
+		// Normal path: add block cycles, leave the slice if its budget is spent,
+		// else call the event test if it is due (cold, out of line).
+		iPsxAddCycles(blockCycles, true);
 		armEmitCondBranch(a64::le, iopExitRecompiledCode);
-
-		// Check if event is pending: cycle >= iopNextEventCycle
-		armAsm->Ldr(a64::x3, armPsxRegMem(&psxRegs.iopNextEventCycle));
-		armAsm->Cmp(a64::x2, a64::x3);
-		a64::Label noEvent;
-		// Unsigned predicate — see clamp note above. Both operands are u32;
-		// signed lt would mis-fire after either crosses 2^31.
-		armAsm->B(&noEvent, a64::lo);
-
-		// Event pending — call event test
-		armEmitCall((void*)iopEventTest);
-
-		if (newpc != 0xffffffff)
-		{
-			armAsm->Ldr(RWSCRATCH, armPsxRegMem(&psxRegs.pc));
-			armAsm->Cmp(RWSCRATCH, newpc);
-			armEmitCondBranch(a64::ne, iopDispatcherReg);
-		}
-
-		armAsm->Bind(&noEvent);
+		iopEmitEventCheck(newpc);
 	}
 }
 
@@ -909,16 +1296,7 @@ void rpsxSYSCALL()
 	// and re-dispatch. (x86 carries a "did pc change?" fall-through check
 	// here; it can only trigger for a SYSCALL sitting AT the vector, and
 	// falling through into the block tail would be wrong even then.)
-	armAsm->Ldr(a64::x0, armPsxRegMem(&psxRegs.cycle));
-	if (psxScaleBlockCycles() < 4096)
-		armAsm->Add(a64::x0, a64::x0, psxScaleBlockCycles());
-	else
-	{
-		armAsm->Mov(a64::x1, static_cast<u64>(psxScaleBlockCycles()));
-		armAsm->Add(a64::x0, a64::x0, a64::x1);
-	}
-	armAsm->Str(a64::x0, armPsxRegMem(&psxRegs.cycle));
-	iPsxAddEECycles(psxScaleBlockCycles());
+	iPsxAddCycles(psxScaleBlockCycles(), false);
 	armEmitJmp(iopDispatcherReg);
 }
 
@@ -937,16 +1315,7 @@ void rpsxBREAK()
 	armEmitCall((void*)psxException);
 
 	// See rpsxSYSCALL — pc always changed, dispatch unconditionally.
-	armAsm->Ldr(a64::x0, armPsxRegMem(&psxRegs.cycle));
-	if (psxScaleBlockCycles() < 4096)
-		armAsm->Add(a64::x0, a64::x0, psxScaleBlockCycles());
-	else
-	{
-		armAsm->Mov(a64::x1, static_cast<u64>(psxScaleBlockCycles()));
-		armAsm->Add(a64::x0, a64::x0, a64::x1);
-	}
-	armAsm->Str(a64::x0, armPsxRegMem(&psxRegs.cycle));
-	iPsxAddEECycles(psxScaleBlockCycles());
+	iPsxAddCycles(psxScaleBlockCycles(), false);
 	armEmitJmp(iopDispatcherReg);
 }
 
@@ -1007,8 +1376,8 @@ static __fi u32 psxRecClearMem(u32 pc)
 	// from iopJITCompile; mid-block words still hold the trampoline, so a
 	// fnptr-based early-exit would leak mid-block writes through to stale
 	// compiled code.
-	int blockidx = recBlocks.Index(HWADDR(pc));
-	if (blockidx == -1)
+	auto blockidx = recBlocks.Index(HWADDR(pc));
+	if (!blockidx)
 		return 4;
 
 	u32 lowerextent = pc, upperextent = pc + 4;
@@ -1017,8 +1386,8 @@ static __fi u32 psxRecClearMem(u32 pc)
 	// bodies reach into it. `scanidx` is the cursor; `blockidx` only follows it
 	// down onto blocks we actually absorb, so a skipped survivor never becomes
 	// the start of the removal range below.
-	int scanidx = blockidx - 1;
-	while (BASEBLOCKEX* pexblock = recBlocks[scanidx])
+	auto scanidx = recBlocks.Previous(blockidx);
+	while (const BASEBLOCKEX* pexblock = recBlocks[scanidx])
 	{
 		if (pexblock->startpc + pexblock->size * 4 <= HWADDR(lowerextent))
 		{
@@ -1031,16 +1400,19 @@ static __fi u32 psxRecClearMem(u32 pc)
 			if (pexblock->startpc + s_maxBlockBytes <= HWADDR(lowerextent))
 				break;
 
-			scanidx--;
+			scanidx = recBlocks.Previous(scanidx);
 			continue;
 		}
 
 		lowerextent = std::min(lowerextent, pexblock->startpc);
 		blockidx = scanidx;
-		scanidx--;
+		scanidx = recBlocks.Previous(scanidx);
 	}
 
-	while (BASEBLOCKEX* pexblock = recBlocks[blockidx])
+	// Every block from blockidx up to the first one at or above the merged
+	// range goes, in one Remove.
+	Arm64BaseBlocks::Position toRemoveLast{};
+	for (auto pos = blockidx; const BASEBLOCKEX* pexblock = recBlocks[pos]; pos = recBlocks.Next(pos))
 	{
 		if (pexblock->startpc >= HWADDR(upperextent))
 			break;
@@ -1048,8 +1420,10 @@ static __fi u32 psxRecClearMem(u32 pc)
 		lowerextent = std::min(lowerextent, pexblock->startpc);
 		upperextent = std::max(upperextent, pexblock->startpc + pexblock->size * 4);
 		iopCovAdjust(pexblock->startpc, pexblock->size * 4, -1);
-		recBlocks.Remove(blockidx, blockidx);
+		toRemoveLast = pos;
 	}
+	if (toRemoveLast)
+		recBlocks.Remove(blockidx, toRemoveLast);
 
 	// Clear all blocks in the range
 	for (u32 addr = lowerextent; addr < upperextent; addr += 4)
@@ -1097,12 +1471,6 @@ void iopStoreClearHit(u32 addr)
 	recClearIOP((addr & 0x1fffffff) & ~3u, 1);
 }
 
-static void iopClearRecLUT(BASEBLOCK* base, int count)
-{
-	for (int i = 0; i < count / 4; i++)
-		base[i].SetFnptr((uptr)iopJITCompile);
-}
-
 // =====================================================================================================
 //  Reserve / Reset / Shutdown / Execute
 // =====================================================================================================
@@ -1112,8 +1480,7 @@ static void recReserveRAM()
 	recLutEntries =
 		((Ps2MemSize::ExposedIopRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2) / 4);
 
-	if (recLutReserve.size() != recLutEntries)
-		recLutReserve.resize(recLutEntries);
+	recLutReserve.Resize(recLutEntries);
 
 	recLutUnmapped.resize(_64kb / 4);
 
@@ -1168,9 +1535,9 @@ void recResetIOP()
 	armStartBlock();
 	_DynGen_Dispatchers();
 	recPtr = armEndBlock();
+	s_blocksStart = recPtr;
 
-	iopClearRecLUT(reinterpret_cast<BASEBLOCK*>(recLutReserve.data()),
-		Ps2MemSize::ExposedIopRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2);
+	recLutReserve.Reset((uptr)iopJITCompile);
 
 	BASEBLOCK* unmapped = recLutUnmapped.data();
 
@@ -1238,18 +1605,54 @@ void recResetIOP()
 static void recShutdown()
 {
 	s_iopConstantPool.Destroy();
-	recLutReserve.deallocate();
+	recLutReserve.Free();
 
 	safe_free(s_pInstCache);
 	s_nInstCacheSize = 0;
 
 	recPtr = nullptr;
 	recPtrEnd = nullptr;
+	s_blocksStart = nullptr;
+}
+
+RecCrashReport::RecSlices RecCrashReport::IopSlices()
+{
+	RecSlices slices;
+	slices.blocks_start = reinterpret_cast<uptr>(s_blocksStart);
+	// recReserve puts the code region's end one slop below the constant pool.
+	slices.pool_start = recPtrEnd ? reinterpret_cast<uptr>(recPtrEnd) + _64kb : 0;
+	return slices;
+}
+
+bool RecCrashReport::FindIopBlock(uptr host_pc, BlockHit* hit)
+{
+	const BASEBLOCKEX* block = recBlocks.FindByHostPc(host_pc);
+	if (!block)
+		return false;
+	hit->guest_pc = block->startpc;
+	hit->guest_words = block->size;
+	hit->host_start = block->fnptr;
+	hit->host_size = block->x86size;
+	return true;
 }
 
 static __noinline s32 recExecuteBlock(s32 eeCycles)
 {
 	psxRegs.iopBreak = 0;
+
+	// iopDispatcherReg finds a block with an 8-byte load at pc * 2 into the
+	// page's table, which reads the right entry only when pc is a multiple of
+	// 4. A jump to an unaligned address leaves the slice with pc at that
+	// address (psxSetBranchReg), and the IOP stays there: each slice reports it
+	// again and runs nothing. The slice says it used its whole budget, because
+	// the IOP thread runs a slice that used none again at once.
+	if (psxRegs.pc & 3) [[unlikely]]
+	{
+		iopRecError(kIopRecErrorUnalignedEntry, 0, 0);
+		psxRegs.iopCycleEE = 0;
+		return 0;
+	}
+
 	psxRegs.iopCycleEE = eeCycles;
 
 	((void (*)())iopEnterRecompiledCode)();
@@ -1306,6 +1709,7 @@ static void iopRecRecompile(const u32 startpc)
 
 	armSetAsmPtr(recPtr, recPtrEnd - recPtr + _64kb, &s_iopConstantPool);
 	armStartBlock();
+	pxAssert(s_loadColdSites.empty() && s_eventColdSites.empty());
 
 	s_pCurBlock = PSX_GETBLOCK(startpc);
 	pxAssert(s_pCurBlock->GetFnptr() == (uptr)iopJITCompile);
@@ -1342,7 +1746,9 @@ static void iopRecRecompile(const u32 startpc)
 	// BIOS call interception
 	if ((psxHu32(HW_ICFG) & 8) && (HWADDR(startpc) == 0xa0 || HWADDR(startpc) == 0xb0 || HWADDR(startpc) == 0xc0))
 	{
+		psxEmitSpill();
 		armEmitCall((void*)psxBiosCall);
+		psxEmitReload();
 		// If psxBiosCall returns non-zero, skip to dispatcher. CBNZ folds
 		// the Tst + B.ne pair (AX-12, after ARMSX2 1c1d0b880).
 		armEmitCbnz(RWRET, iopDispatcherReg);
@@ -1491,17 +1897,7 @@ StartRecomp:
 			// slot.
 			_psxFlushCall(FLUSH_EVERYTHING);
 
-			armAsm->Ldr(a64::x0, armPsxRegMem(&psxRegs.cycle));
-			u32 scaledCycles = psxScaleBlockCycles();
-			if (scaledCycles < 4096)
-				armAsm->Add(a64::x0, a64::x0, scaledCycles);
-			else
-			{
-				armAsm->Mov(a64::x1, static_cast<u64>(scaledCycles));
-				armAsm->Add(a64::x0, a64::x0, a64::x1);
-			}
-			armAsm->Str(a64::x0, armPsxRegMem(&psxRegs.cycle));
-			iPsxAddEECycles(psxScaleBlockCycles());
+			iPsxAddCycles(psxScaleBlockCycles(), false);
 		}
 
 		if (link_next_block || !psxbranch)
@@ -1522,6 +1918,11 @@ StartRecomp:
 			psxbranch = 3;
 		}
 	}
+
+	// The slow paths of the block's loads go after its last instruction, which
+	// never falls through (every block ends in a branch to a linked block, the
+	// dispatcher or the exit).
+	psxEmitColdSites();
 
 	pxAssert(armGetCurrentCodePointer() < SysMemory::GetIOPRecEnd());
 

@@ -1,12 +1,11 @@
 import re
 import unittest
 
-from ios_source import SWIFT, block, read, without_comments
+from ios_source import block, read, store_text, swift, without_comments
 
 
-MODELS = SWIFT / "Models"
-STORE = MODELS / "SettingsStore.swift"
-LIBRARY = MODELS / "ShaderPresetLibrary.swift"
+STORE = swift("SettingsStore.swift")
+LIBRARY = swift("ShaderPresetLibrary.swift")
 
 # A value carrying one of these is a container path, which changes on every install.
 CONTAINER_SOURCES = (
@@ -26,15 +25,14 @@ class ShaderPresetPathTests(unittest.TestCase):
         cls.store = without_comments(read(STORE))
         cls.library = without_comments(read(LIBRARY))
         # Extensions live in sibling files, so a write that moved into one is still caught.
-        cls.store_all = "\n".join(
-            without_comments(read(p)) for p in sorted(MODELS.glob("SettingsStore*.swift")))
+        cls.store_all = without_comments(store_text())
 
     def test_the_selection_is_a_setting_backed_token(self):
         self.assertRegex(
-            self.store, r'key:\s*"ShaderChainPresetRef"',
+            self.store_all, r'key:\s*"ShaderChainPresetRef"',
             "SettingsStore does not declare a Setting for ShaderChainPresetRef")
         self.assertRegex(
-            self.store, r'section:\s*"EmuCore/GS",\s*key:\s*"ShaderChainPresetRef"',
+            self.store_all, r'section:\s*"EmuCore/GS",\s*key:\s*"ShaderChainPresetRef"',
             "ShaderChainPresetRef is not in EmuCore/GS beside ShaderChainPreset")
 
     def test_nothing_persists_a_container_path_as_the_selection(self):
@@ -50,7 +48,7 @@ class ShaderPresetPathTests(unittest.TestCase):
                     f"{source} instead of ShaderPresetLibrary.token(for:)")
 
     def test_the_token_setting_is_only_ever_committed_with_its_own_property(self):
-        commits = re.findall(r"commit\(_shaderChainPresetRefConfig,\s*([^)]+)\)", self.store_all)
+        commits = re.findall(r"commit\((?:Self\.)?_shaderChainPresetRefConfig,\s*([^)]+)\)", self.store_all)
         self.assertTrue(commits, "the token setting is never committed, so it never persists")
         for value in commits:
             self.assertEqual(

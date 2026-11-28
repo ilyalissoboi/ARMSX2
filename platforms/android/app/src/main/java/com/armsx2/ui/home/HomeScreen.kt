@@ -132,6 +132,9 @@ import com.armsx2.ui.common.StatusChip
 import com.armsx2.ui.settings.controllerFocusable
 import kotlin.math.abs
 
+/** How far the bottom toolbar (and the search pinned above it) stands off the bottom edge. */
+private val BottomBarLift = 12.dp
+
 private val LocalCustomCoverMap = staticCompositionLocalOf<Map<String, java.io.File>> { emptyMap() }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -283,32 +286,29 @@ fun HomeScreen(
         // (behind the gesture bar) so it never leaves an exposed strip at the bottom —
         // that strip was the "blue bar" in landscape.
         backgroundLayer = {
-            // Nothing of the library shows behind the screensaver, whose scrim is opaque from its
-            // first frame, so the backdrop stops while it is up: every frame the wave, Flurry or a GIF
-            // drew there still had the whole screen composited again, for nobody.
+            // The screensaver's scrim is opaque from its first frame, so the backdrop stops while it
+            // is up: the wave, Flurry or a GIF would otherwise redraw behind it every frame.
             if (!LibraryScreensaver.showing.value) {
                 val libraryBg = LibraryBackground.uri.value
                 if (libraryBg == null) {
-                    // Default: the live PS3-XMB wave (XmbGlView — a GLES3 port of linkev's
-                    // grid-displacement mesh, matching iOS). When GL can't init — older Mali without
-                    // float-texture filtering, or any EGL failure — we fall back to LibraryWaveBackground,
-                    // a procedural PPSSPP-style animated background drawn on the hardware 2D Canvas (no
-                    // GLES3, runs anywhere) that reads the SAME colour prefs as the GL wave, so Mali users
-                    // finally get an animated, recolourable backdrop instead of the old fixed GIF. The
-                    // bundled still is the cheap floor shown during GL startup (and, once the wave is up,
-                    // sits hidden behind it). Custom backgrounds below override all of this.
+                    // Default: the live PS3-XMB wave (XmbGlView, a GLES3 port of linkev's
+                    // grid-displacement mesh, matching iOS). When GL can't init (older Mali without
+                    // float-texture filtering, or any EGL failure), fall back to LibraryWaveBackground,
+                    // a procedural PPSSPP-style animated background on the hardware 2D Canvas (no
+                    // GLES3) that reads the same colour prefs as the GL wave. The bundled still is the
+                    // placeholder shown during GL startup and sits hidden behind the wave once it is up.
+                    // Custom backgrounds below override all of this.
                     if (LibraryBackground.flurry.value) {
-                        // Flurry, in the same shell as the XMB wave: if GL cannot come up we fall back
-                        // to the 2D backdrop rather than leaving a hole, exactly as XmbGlView does.
+                        // Flurry falls back to the 2D backdrop when GL cannot come up, as XmbGlView does.
                         var flurryGl by remember { mutableStateOf<Boolean?>(null) }
                         if (flurryGl == false) {
                             LibraryWaveBackground(Modifier.fillMaxSize())
                         } else {
                             AndroidView(
                                 factory = {
-                                    // currentSpec() resolves which saver AND resolves a "random"
-                                    // preset to a concrete one — read once here, at view creation,
-                                    // so random means once per library open and not once per frame.
+                                    // currentSpec() resolves which saver, and a "random" preset to a
+                                    // concrete one. Read once here at view creation, so random means
+                                    // once per library open, not once per frame.
                                     SaverGlView(it, LibraryBackground.currentSpec()).apply {
                                         onGlStatus = { ok -> flurryGl = ok }
                                     }
@@ -320,8 +320,8 @@ fun HomeScreen(
                             )
                         }
                     } else if (LibraryBackground.animated2D.value) {
-                        // User opted into the lightweight 2D animated wave everywhere (#Luminz) — the same
-                        // backdrop GL-fail devices get; skip the GLES3 XmbGlView entirely.
+                        // The user chose the lightweight 2D animated wave everywhere: the same
+                        // backdrop GL-fail devices get, skipping the GLES3 XmbGlView.
                         LibraryWaveBackground(Modifier.fillMaxSize())
                     } else {
                         var xmbGlState by remember { mutableStateOf<Boolean?>(null) } // null=starting, true=up, false=failed
@@ -350,10 +350,8 @@ fun HomeScreen(
                     )
                 }
                 // Scrim so covers and text stay readable over the backdrop. A user-picked image can
-                // be any brightness, so it gets the full dark scrim. The XMB is our own controlled
-                // backdrop (dark at the top where the content sits) and a heavy scrim just muddied
-                // its blue into navy — so it gets only a whisper of dimming, letting the vivid blue
-                // read through.
+                // be any brightness, so it gets the full dark scrim; the XMB is dark where the content
+                // sits, so it gets only a light one.
                 val scrimTop = if (libraryBg == null) 0.06f else 0.55f
                 val scrimBottom = if (libraryBg == null) 0.20f else 0.80f
                 Box(
@@ -610,6 +608,20 @@ fun HomeScreen(
                     bottomEdge = bottomEdge,
                 )
             }
+            val librarySearch: @Composable (Modifier) -> Unit = { modifier ->
+                SearchField(
+                    value = state.query,
+                    onClick = { LibraryKeyboard.open(viewModel.state.value.query, viewModel::setQuery, searchPlaceholder) },
+                    placeholder = searchPlaceholder,
+                    modifier = modifier,
+                    selected = HomeInputController.zone.value == HomeZone.Search && com.armsx2.ui.common.PadInput.active.value,
+                    onClear = if (state.query.isNotEmpty()) { { viewModel.setQuery("") } } else null,
+                )
+            }
+            // With the toolbar at the bottom, the search field sits just above it instead of
+            // scrolling away with the top of the grid, and the pair stands a little off the
+            // bottom edge, nearer the thumb.
+            val searchPinned = toolbarBottom && state.initialized && showSearch
             LazyVerticalGrid(
                 columns = columns,
                 state = gridState,
@@ -618,7 +630,9 @@ fun HomeScreen(
                     start = 8.dp + cutout.calculateStartPadding(ld),
                     end = 8.dp + cutout.calculateEndPadding(ld),
                     top = if (toolbarBottom) statusBarTop + 8.dp else 0.dp,
-                    bottom = if (toolbarBottom) navBarBottom + 72.dp else 16.dp,
+                    bottom = if (toolbarBottom) {
+                        navBarBottom + 72.dp + BottomBarLift + if (searchPinned) 64.dp else 0.dp
+                    } else 16.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -626,16 +640,8 @@ fun HomeScreen(
                 if (!toolbarBottom) {
                     item(span = { GridItemSpan(maxLineSpan) }) { libraryToolbar(false) }
                 }
-                if (state.initialized && showSearch) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        SearchField(
-                            value = state.query,
-                            onClick = { LibraryKeyboard.open(viewModel.state.value.query, viewModel::setQuery, searchPlaceholder) },
-                            placeholder = searchPlaceholder,
-                            modifier = Modifier.fillMaxWidth(),
-                            selected = HomeInputController.zone.value == HomeZone.Search && com.armsx2.ui.common.PadInput.active.value,
-                        )
-                    }
+                if (state.initialized && showSearch && !toolbarBottom) {
+                    item(span = { GridItemSpan(maxLineSpan) }) { librarySearch(Modifier.fillMaxWidth()) }
                 }
 
                 // List layout: one filter control instead of category sections. Stacking shelves
@@ -999,15 +1005,18 @@ fun HomeScreen(
             // grid's contentPadding gives the top bar (8dp + display cutout); otherwise
             // the bottom bar spans edge-to-edge and reads wider than the top.
             if (toolbarBottom) {
-                Box(
+                Column(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(
                             start = 8.dp + cutout.calculateStartPadding(ld),
                             end = 8.dp + cutout.calculateEndPadding(ld),
+                            bottom = BottomBarLift,
                         ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (searchPinned) librarySearch(Modifier.fillMaxWidth())
                     libraryToolbar(true)
                 }
             }
@@ -1114,23 +1123,21 @@ fun HomeScreen(
                 }
                 // Save states for this game, straight from the library. Only offered when some
                 // exist — a "Load state" row that opens onto nothing is worse than no row.
-                val slots by androidx.compose.runtime.produceState(initialValue = emptyList<com.armsx2.SaveSlotLookup.Slot>(), game.serial) {
+                val hasSaves by androidx.compose.runtime.produceState(initialValue = false, game.serial) {
                     value = withContext(Dispatchers.IO) {
-                        com.armsx2.SaveSlotLookup.slotsFor(context, game.serial)
+                        com.armsx2.ui.saves.SaveCatalog.hasSaves(context, game.serial)
                     }
                 }
-                if (slots.isNotEmpty())
+                if (hasSaves)
                 {
                     GameMenuAction("💾", str("games.loadState"), "game-menu.loadstate") {
                         menuGame = null
-                        // ★ The real Save Manager, not a bespoke list.
-                        //
-                        // It already renders slots as a grid with preview thumbnails and has its
-                        // own back button — which is both what was asked for and the answer to a
-                        // modal with no touch exit. contextGame exists for exactly this: it is how
-                        // the Save Manager already operates on a game that is not running.
-                        com.armsx2.runtime.MainActivityRuntime.contextGame.value = game
-                        com.armsx2.navigation.UiNavigator.navigate(com.armsx2.navigation.AppRoute.SaveManager)
+                        // The same Save Manager the drawer opens, listing every game's saves,
+                        // scrolled to this one. It reads the save folders and the library, so it
+                        // needs no game in context.
+                        com.armsx2.navigation.UiNavigator.navigate(
+                            com.armsx2.navigation.AppRoute.SaveManager(focusSerial = game.serial),
+                        )
                     }
                 }
                 GameMenuAction("⚙", str("action.settings"), "game-menu.settings") {
@@ -1251,6 +1258,10 @@ fun HomeScreen(
                     viewModel.setHidden(entry, !hidden)
                     menuGame = null
                 }
+                GameMenuAction("⚑", str("bugreport.menu.game"), "game-menu.report") {
+                    menuGame = null
+                    scope.launch { com.armsx2.ui.bugreport.BugReportFlow.openForGame(context, game) }
+                }
             }
           }
         }
@@ -1267,6 +1278,9 @@ fun HomeScreen(
             onDismiss = { viewModel.dismissDiscPicker() },
         )
     }
+
+    // After a crash: the evidence was set aside at startup, and the library is where the user is.
+    com.armsx2.ui.bugreport.CrashReportPrompt()
 
     quickLoadConfirm?.let { game ->
         val needBytes = remember(game.uri) { com.armsx2.QuickLoadSetup.estimatedBytes(context, game) }
@@ -1810,9 +1824,6 @@ private fun LibraryOverflowMenu(
             closeThen { onSort(HomeSort.RecentlyPlayed) }
         }
         OverflowSeparator()
-        // Memory card covers, a section of its own: each game's PS2 save icon, from the player's own
-        // cards, as its cover (Off / Animated / Still, cycling like Cover region), the Icon Museum,
-        // and a note on how it works.
         Text(
             text = str("games.section.memcardCovers"),
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
@@ -2366,8 +2377,8 @@ private fun GameCover(
         com.armsx2.runtime.MainActivityRuntime.eState.value == com.armsx2.EmuState.STOPPED &&
         // Nothing to see under the screensaver or the Icon Museum, so no frames drawn for it.
         !LibraryScreensaver.showing.value && !MemcardIconViewerState.open.value
-    // On the GPU a reflection draws the icon itself (the same key, so the same clock: it moves in
-    // step, for next to nothing); the software renderer's reflection reuses the tile's frames.
+    // On the GPU a reflection draws the icon itself (same key, so same clock, moving in step at
+    // negligible cost); the software renderer's reflection reuses the tile's frames.
     val gpu = IconGl.available.value
     val animating = moving && (liveIn == null || gpu)
     var animReady by remember(game.serial, animating) { mutableStateOf(false) }
@@ -2548,7 +2559,7 @@ object HomeInputController {
      *  Search, Recents, Grid. When the toolbar is at the bottom it isn't above. */
     private fun zoneAboveGrid(): HomeZone = when {
         recentCount > 0 -> HomeZone.Recents
-        searchAvailable -> HomeZone.Search
+        searchAvailable && !toolbarAtBottom -> HomeZone.Search
         !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
         else -> HomeZone.Grid
     }
@@ -2574,17 +2585,21 @@ object HomeInputController {
                     recentCount > 0 -> HomeZone.Recents
                     else -> HomeZone.Grid
                 }
-                toolbarAtBottom && dy < 0 -> zone.value = HomeZone.Grid
+                toolbarAtBottom && dy < 0 -> zone.value = if (searchAvailable) HomeZone.Search else HomeZone.Grid
                 dx != 0 && toolbarActions.isNotEmpty() ->
                     toolbarIndex.intValue = (toolbarIndex.intValue + dx).coerceIn(0, toolbarActions.lastIndex)
             }
-            HomeZone.Search -> when {
-                dy < 0 -> if (!toolbarAtBottom && toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
+            // With the toolbar at the bottom the search sits above it, below the grid.
+            HomeZone.Search -> if (toolbarAtBottom) when {
+                dy < 0 -> zone.value = HomeZone.Grid
+                dy > 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
+            } else when {
+                dy < 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                 dy > 0 -> zone.value = if (recentCount > 0) HomeZone.Recents else HomeZone.Grid
             }
             HomeZone.Recents -> when {
                 dy < 0 -> zone.value = when {
-                    searchAvailable -> HomeZone.Search
+                    searchAvailable && !toolbarAtBottom -> HomeZone.Search
                     !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
                     else -> HomeZone.Recents
                 }
@@ -2610,8 +2625,9 @@ object HomeInputController {
                 dy > 0 -> {
                     val before = viewModel.state.value.selectedIndex
                     viewModel.moveSelection(columns)
-                    if (viewModel.state.value.selectedIndex == before && toolbarAtBottom && toolbarActions.isNotEmpty()) {
-                        zone.value = HomeZone.Toolbar
+                    if (viewModel.state.value.selectedIndex == before && toolbarAtBottom) {
+                        if (searchAvailable) zone.value = HomeZone.Search
+                        else if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                     }
                 }
             }
@@ -2822,8 +2838,8 @@ private fun ShelfGameCard(game: GameInfo, width: Dp, reflectionHeight: Dp, selec
             // Fade the reflection out toward the front of the shelf.
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x55000000)))))
         }
-        // Title under the cover when "Name on grid" is on — shelf covers honour it too now — and
-        // always under Memory Card Covers (see coverNames).
+        // Title under the cover when "Name on grid" is on, and always under Memory Card Covers
+        // (see coverNames).
         if (coverNames()) {
             Text(
                 game.displayTitle(EnglishTitles.enabled.value),

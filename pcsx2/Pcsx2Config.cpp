@@ -417,7 +417,7 @@ Pcsx2Config::SpeedhackOptions& Pcsx2Config::SpeedhackOptions::DisableAll()
 	bitset = 0;
 	EECycleRate = 0;
 	EECycleSkip = 0;
-	iopThreadLag = IopThread::kDefaultLag;
+	iopThreadLag = IopThread::kDefaultSettingLag;
 
 	return *this;
 }
@@ -436,6 +436,7 @@ void Pcsx2Config::SpeedhackOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(vu1Instant);
 	SettingsWrapBitBool(iopThread);
 	SettingsWrapBitBool(iopThreadLockstep);
+	SettingsWrapBitBool(iopThreadDeferSif);
 	SettingsWrapEntry(iopThreadLag);
 	SettingsWrapBitBool(DynamicEECycleRate);
 	SettingsWrapEntry(DynamicEECycleRateTrace);
@@ -959,6 +960,7 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 
 		OpEqu(ShaderChainEnabled) &&
 		OpEqu(ShaderChainPreset) &&
+		OpEqu(ShaderChainScale) &&
 
 		OpEqu(LsfgEnabled) &&
 		OpEqu(LsfgMultiplier) &&
@@ -1240,6 +1242,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 
 	SettingsWrapEntryEx(ShaderChainEnabled, "ShaderChainEnabled");
 	SettingsWrapEntryEx(ShaderChainPreset, "ShaderChainPreset");
+	SettingsWrapEntryEx(ShaderChainScale, "ShaderChainScale");
 
 	SettingsWrapEntryEx(LsfgEnabled, "LsfgEnabled");
 	// Bitfield, not Entry: LsfgMultiplier is a u8, and the plain entry wrapper has no

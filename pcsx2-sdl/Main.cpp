@@ -24,6 +24,7 @@
 // Audio + input come from SDL3 via the existing SDLAudioStream / SDLInputSource
 // modules in the core (already linked, already non-Qt).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -36,11 +37,20 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <SDL3/SDL.h>
+
+#ifdef __linux__
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 #include "fmt/format.h"
 
@@ -133,12 +143,30 @@ static std::condition_variable s_cpu_queue_cv;
 // being called from the CPU thread itself (which would self-deadlock).
 static std::atomic<std::thread::id> s_cpu_thread_id{};
 
-// Background game-list scanner. FullscreenUI's GameList page calls
-// Host::RefreshGameListAsync, which spawns a single worker thread to
-// GameList::Refresh. The thread is joined (blocking) at shutdown and at
-// restart, to avoid two scans racing.
+// Background game-list scanner. The CPU thread starts one at launch, and Big
+// Picture's refresh buttons start more from the GS thread through
+// Host::RefreshGameListAsync.
+//
+// GameList::Refresh holds the CDVD lock for the whole scan, and
+// VMManager::Initialize fails if it cannot take that lock, so no scan may be
+// running when a game boots. Initialize calls Host::CancelGameListRefresh
+// first: that sets s_gamelist_cancel, which the scan polls between files, and
+// waits for the thread to end. It also blocks new scans until
+// Host::OnVMDestroyed, because the VM holds the lock from then on.
+//
+// RefreshGameListAsync never waits for the scan thread. Big Picture calls it
+// with the GameList lock held and the scan thread needs that lock to add
+// entries, so a wait there would deadlock. A request made during a scan
+// cancels it, and the scan thread runs the new one when it has ended.
+static std::mutex s_gamelist_lock; // guards everything below except s_gamelist_cancel
+static std::condition_variable s_gamelist_idle_cv;
 static std::thread s_gamelist_thread;
-static std::atomic<bool> s_gamelist_running{false};
+static bool s_gamelist_scanning = false; // the scan thread has not finished
+static bool s_gamelist_rescan = false; // a request arrived during the scan
+static bool s_gamelist_rescan_invalidate = false;
+static bool s_gamelist_blocked = false; // a game is booting or running, or we are exiting
+static bool s_gamelist_rescan_after_vm = false; // a scan was cut short or refused while blocked
+static std::atomic<bool> s_gamelist_cancel{false};
 
 //////////////////////////////////////////////////////////////////////////
 // Settings + lifecycle
@@ -193,6 +221,10 @@ bool Pcsx2SDL::InitializeConfig()
 		Console.WriteLnFmt("Initialising fresh config at {}.", ini_path);
 		VMManager::SetDefaultSettings(*s_base_settings, true, true, true, true, true);
 	}
+
+	// A file from before a default changed is moved to the new default once; the Save below writes it. A file just
+	// made by SetDefaultSettings() is already marked.
+	VMManager::Internal::MigrateSettings(*s_base_settings);
 
 	// Secrets layer (achievements credentials etc). Created on first run;
 	// failure to create is non-fatal — just log and continue.
@@ -312,9 +344,8 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 		}
 		if (argv[i][0] == '-')
 		{
-			// Note for anyone arriving from the Qt frontend: this one takes only -bigpicture
-			// of its flags - no -fullscreen, -nogui, -batch or -fastboot. Fullscreen is always
-			// on, and with no ISO it starts in the Big Picture game-picker.
+			// Of the Qt frontend's flags only -bigpicture is taken (no -fullscreen, -nogui, -batch
+			// or -fastboot): fullscreen is always on, and with no ISO it starts in Big Picture.
 			std::fprintf(stderr, "Unknown argument: '%s'\nRun with --help for the accepted options.\n", argv[i]);
 			return false;
 		}
@@ -357,6 +388,105 @@ void Pcsx2SDL::InstallSignalHandler()
 	std::signal(SIGINT, &HandleSignal);
 	std::signal(SIGHUP, &HandleSignal);
 }
+
+#ifdef __linux__
+// The turn a connected connector's "panel orientation" property asks for, in WindowInfo::surface_rotation's
+// units (clockwise quarter turns of the picture). 0 when the property is absent or "Normal". nullopt when the
+// connector is not connected.
+static std::optional<u8> ReadConnectorPanelRotation(int fd, u32 connector_id)
+{
+	// A non-zero mode count keeps the kernel from probing the connector again.
+	drm_mode_modeinfo mode = {};
+	drm_mode_get_connector conn = {};
+	conn.connector_id = connector_id;
+	conn.modes_ptr = reinterpret_cast<uintptr_t>(&mode);
+	conn.count_modes = 1;
+	constexpr u32 DRM_MODE_CONNECTED = 1;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 || conn.connection != DRM_MODE_CONNECTED)
+		return std::nullopt;
+
+	drm_mode_obj_get_properties props = {};
+	props.obj_id = connector_id;
+	props.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+		return 0;
+	std::vector<u32> ids(props.count_props);
+	std::vector<u64> values(props.count_props);
+	props.props_ptr = reinterpret_cast<uintptr_t>(ids.data());
+	props.prop_values_ptr = reinterpret_cast<uintptr_t>(values.data());
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+		return 0;
+
+	for (size_t i = 0; i < std::min<size_t>(ids.size(), props.count_props); i++)
+	{
+		drm_mode_get_property prop = {};
+		prop.prop_id = ids[i];
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0 || std::strcmp(prop.name, "panel orientation") != 0)
+			continue;
+
+		std::vector<drm_mode_property_enum> enums(prop.count_enum_blobs);
+		prop.enum_blob_ptr = reinterpret_cast<uintptr_t>(enums.data());
+		prop.count_values = 0;
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0)
+			return 0;
+
+		// The names are the interface (drm_connector.c). "Left Side Up": the panel's left edge is at the top of
+		// the case, so the picture turns a quarter counter-clockwise on it.
+		for (size_t e = 0; e < std::min<size_t>(enums.size(), prop.count_enum_blobs); e++)
+		{
+			if (enums[e].value != values[i])
+				continue;
+			const std::string_view name(enums[e].name);
+			Console.WriteLnFmt("DRM: connector {} panel orientation is \"{}\".", connector_id, name);
+			if (name == "Right Side Up")
+				return 1;
+			if (name == "Upside Down")
+				return 2;
+			if (name == "Left Side Up")
+				return 3;
+			return 0;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+// How the display panel is mounted, read from the first connected DRM connector: the display Mesa's
+// VK_KHR_display lists first, which is the one the renderer picks. The kernel takes the orientation from
+// the device tree or its quirk table. A handheld with a portrait panel in a landscape case, such as the
+// Retroid Pocket Flip 2, reports one; with nothing to turn the picture for us on bare KMS, the renderer
+// pre-rotates it.
+static u8 ReadDRMPanelRotation()
+{
+	for (int card = 0; card < 16; card++)
+	{
+		const std::string path = fmt::format("/dev/dri/card{}", card);
+		const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+
+		std::optional<u8> rotation;
+		drm_mode_card_res res = {};
+		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 && res.count_connectors > 0)
+		{
+			std::vector<u32> connectors(res.count_connectors);
+			res = {};
+			res.connector_id_ptr = reinterpret_cast<uintptr_t>(connectors.data());
+			res.count_connectors = static_cast<u32>(connectors.size());
+			if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0)
+			{
+				for (size_t i = 0; i < std::min<size_t>(connectors.size(), res.count_connectors) && !rotation; i++)
+					rotation = ReadConnectorPanelRotation(fd, connectors[i]);
+			}
+		}
+		close(fd);
+
+		if (rotation.has_value())
+			return rotation.value();
+	}
+	return 0;
+}
+#endif
 
 #if defined(WAYLAND_API)
 // True when a Wayland compositor is present. On a bare kmsdrm handheld there is
@@ -446,9 +576,9 @@ std::optional<WindowInfo> Pcsx2SDL::BuildWindowInfo()
 {
 	if (s_headless)
 	{
-		// Surfaceless: the GS draws every present into an offscreen texture of this size
-		// instead of a swapchain image. No SDL video, no compositor, no DRM master. The rate
-		// is the pace of the no-game idle present; nobody is watching it.
+		// Surfaceless: the GS draws every present into an offscreen texture of this size instead
+		// of a swapchain image, so there is no SDL video, compositor or DRM master. The refresh
+		// rate only paces the no-game idle present.
 		WindowInfo wi;
 		wi.type = WindowInfo::Type::Surfaceless;
 		wi.surface_width = s_headless_width;
@@ -476,6 +606,9 @@ std::optional<WindowInfo> Pcsx2SDL::BuildWindowInfo()
 	wi.display_connection = nullptr;
 	wi.window_handle = nullptr;
 	wi.surface_handle = nullptr;
+#ifdef __linux__
+	wi.surface_rotation = ReadDRMPanelRotation();
+#endif
 	return wi;
 }
 
@@ -615,6 +748,17 @@ void Host::OnVMStarted()
 
 void Host::OnVMDestroyed()
 {
+	// The CDVD lock is free again. Redo a scan that the game start cut short, so Big Picture does not come back to a
+	// partial list.
+	bool rescan;
+	{
+		std::lock_guard<std::mutex> lock(s_gamelist_lock);
+		s_gamelist_blocked = false;
+		rescan = std::exchange(s_gamelist_rescan_after_vm, false);
+	}
+
+	if (rescan && !s_shutdown_requested.load(std::memory_order_acquire))
+		Host::RefreshGameListAsync(false);
 }
 
 void Host::OnVMPaused()
@@ -711,26 +855,103 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block)
 	s_cpu_queue_cv.notify_all();
 }
 
+namespace
+{
+	// GameList::Refresh and FileSystem::FindFiles poll IsCancelled(). Nothing reads the progress.
+	class GameListScanProgress final : public BaseProgressCallback
+	{
+	public:
+		bool IsCancelled() const override { return s_gamelist_cancel.load(std::memory_order_acquire); }
+
+		void SetTitle(const char* title) override {}
+
+		void DisplayError(const char* message) override { Console.Error("%s", message); }
+		void DisplayWarning(const char* message) override { Console.Warning("%s", message); }
+		void DisplayInformation(const char* message) override { Console.WriteLn("%s", message); }
+		void DisplayDebugMessage(const char* message) override { DevCon.WriteLn("%s", message); }
+
+		void ModalError(const char* message) override { Console.Error("%s", message); }
+		bool ModalConfirmation(const char* message) override
+		{
+			Console.WriteLn("%s", message);
+			return false;
+		}
+		void ModalInformation(const char* message) override { Console.WriteLn("%s", message); }
+	};
+} // namespace
+
+static void GameListScanThreadMain(bool invalidate_cache)
+{
+	Threading::SetNameOfCurrentThread("GameList Refresh");
+
+	GameListScanProgress progress;
+	for (;;)
+	{
+		GameList::Refresh(invalidate_cache, false, &progress);
+
+		std::lock_guard<std::mutex> lock(s_gamelist_lock);
+		if (!s_gamelist_rescan)
+		{
+			s_gamelist_scanning = false;
+			s_gamelist_idle_cv.notify_all();
+			return;
+		}
+
+		invalidate_cache = s_gamelist_rescan_invalidate;
+		s_gamelist_rescan = false;
+		s_gamelist_rescan_invalidate = false;
+		s_gamelist_cancel.store(false, std::memory_order_release);
+	}
+}
+
+// Cancels the running scan, drops any queued one, and waits for the thread to end. That takes as long as the scan
+// needs to finish the file it is on. Scans stay blocked afterwards: the caller is a game boot (the VM then holds the
+// CDVD lock until Host::OnVMDestroyed) or the frontend exiting.
 void Pcsx2SDL::StopGameListRefreshThread()
 {
-	if (!s_gamelist_thread.joinable())
-		return;
-	s_gamelist_thread.join();
+	std::unique_lock<std::mutex> lock(s_gamelist_lock);
+
+	s_gamelist_blocked = true;
+	s_gamelist_rescan = false;
+	s_gamelist_rescan_invalidate = false;
+	if (s_gamelist_scanning)
+	{
+		// The list is left partial: Host::OnVMDestroyed redoes the scan, which is incremental through the cache.
+		s_gamelist_rescan_after_vm = true;
+		s_gamelist_cancel.store(true, std::memory_order_release);
+	}
+
+	s_gamelist_idle_cv.wait(lock, []() { return !s_gamelist_scanning; });
+	if (s_gamelist_thread.joinable())
+		s_gamelist_thread.join();
 }
 
 void Host::RefreshGameListAsync(bool invalidate_cache)
 {
-	// Only one scan at a time — FullscreenUI's "rescan" button can fire
-	// multiple times in quick succession; coalesce by joining the previous
-	// scan first.
-	Pcsx2SDL::StopGameListRefreshThread();
+	std::lock_guard<std::mutex> lock(s_gamelist_lock);
 
-	s_gamelist_running.store(true, std::memory_order_release);
-	s_gamelist_thread = std::thread([invalidate_cache]() {
-		Threading::SetNameOfCurrentThread("GameList Refresh");
-		GameList::Refresh(invalidate_cache, false, nullptr);
-		s_gamelist_running.store(false, std::memory_order_release);
-	});
+	if (s_gamelist_blocked)
+	{
+		// The scan would fail on the CDVD lock. Do it when the VM is gone.
+		s_gamelist_rescan_after_vm = true;
+		return;
+	}
+
+	if (s_gamelist_scanning)
+	{
+		s_gamelist_rescan = true;
+		s_gamelist_rescan_invalidate |= invalidate_cache;
+		s_gamelist_cancel.store(true, std::memory_order_release);
+		return;
+	}
+
+	// The previous scan thread has finished, or is about to return without taking the lock again.
+	if (s_gamelist_thread.joinable())
+		s_gamelist_thread.join();
+
+	s_gamelist_cancel.store(false, std::memory_order_release);
+	s_gamelist_scanning = true;
+	s_gamelist_thread = std::thread(GameListScanThreadMain, invalidate_cache);
 }
 
 void Host::CancelGameListRefresh()
@@ -912,6 +1133,10 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 			return;
 		}
 		MTGS::SetRunIdle(true);
+
+		// Scan once at startup, as the Qt frontend does: without it the game picker opens on an empty list until
+		// the user asks for a refresh. Incremental (the cache is kept), on the background thread.
+		Host::RefreshGameListAsync(false);
 	}
 
 	// The "initial" boot is the ISO/state passed on the CLI. When launching
@@ -974,16 +1199,15 @@ void Pcsx2SDL::CPUThreadMain(VMBootParameters initial_params, bool start_in_fsui
 					continue;
 				}
 
-				// Nothing pending. If no FSUI session is running, exit cleanly
-				// — the user's game finished and there is no UI to show next,
-				// so the frontend's job is done.
-				if (!start_in_fsui)
+				// The game has ended and there is no game list to return to, so exit. A paused VM is not ended:
+				// the pause menu is up, and the poll below lets the gamepad drive it and resume.
+				if (state == VMState::Shutdown && !start_in_fsui)
 				{
 					s_shutdown_requested.store(true, std::memory_order_release);
 					break;
 				}
 
-				// FSUI idle: pump input so the gamepad can drive the menus.
+				// Paused or in the game list: pump input so the gamepad can drive the menus.
 				// Qt does this from a background QTimer; here it has to run
 				// inline. Do it *outside* s_cpu_queue_lock — FSUI menu
 				// callbacks can call Host::RunOnCPUThread, which takes the

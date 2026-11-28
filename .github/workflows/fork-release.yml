@@ -1,7 +1,7 @@
 # Release pipeline for the ilyalissoboi/ARMSX2 fork (X.Y.Z-fork.N releases).
 #
 # Builds the four tiered Android APKs with the same recipe as hand releases
-# (platforms/android/tools/build-release-targets.sh: dual page-size cores, PGO, rotation
+# (platforms/android/tools/build-release-targets.sh: unified core, PGO, rotation
 # signing), attaches them to the release legacy-first, and writes the notes.
 #
 # How to cut a release:
@@ -288,17 +288,15 @@ jobs:
           grep -q "versionCode='$VC'" <<<"$BADGING" || { echo "::error::versionCode is not $VC"; exit 1; }
           grep -q "versionName='$VN'" <<<"$BADGING" || { echo "::error::versionName is not $VN"; exit 1; }
 
-      # The client doesn't report a refused agent, so check both cores carry the identity.
+      # The client doesn't report a refused agent, so check the core carries the identity.
       # Without FORK_RA_UA_VERSION there's nothing to check and the script says so.
-      - name: Verify the client identity reached both cores
+      - name: Verify the client identity reached the core
         env:
           RA_UA_VERSION: ${{ secrets.FORK_RA_UA_VERSION }}
         run: |
           apk="$(ls "$RUNNER_TEMP"/apk/*.apk)"
-          for core in libemucore_4k libemucore_16k; do
-            unzip -p "$apk" "lib/arm64-v8a/$core.so" > "$RUNNER_TEMP/$core.so"
-            bash "$GITHUB_WORKSPACE/.github/workflows/scripts/common/verify-ra-ua-agent.sh" "$RUNNER_TEMP/$core.so" armsx2
-          done
+          unzip -p "$apk" "lib/arm64-v8a/libemucore.so" > "$RUNNER_TEMP/libemucore.so"
+          bash "$GITHUB_WORKSPACE/.github/workflows/scripts/common/verify-ra-ua-agent.sh" "$RUNNER_TEMP/libemucore.so" armsx2
 
       - name: Upload APK
         uses: actions/upload-artifact@v7

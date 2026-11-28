@@ -46,7 +46,6 @@ namespace
 			s->blocks.push_back(b);
 	}
 
-	// Field name of a mismatch line, for the per-class histogram.
 	std::string MismatchClass(const std::string& line)
 	{
 		// "op N pc 0xPPPP field: ..." or "block field: ..."
@@ -146,7 +145,6 @@ int RunVuAotIr(const std::vector<vu_capture::CaptureRecord>& records,
 		for (const auto& l : firstLines)
 			std::printf("  %s\n", l.c_str());
 
-		// ---- Whole-program graph + SSA ----
 		// Entry: the capture's start PC with the key microVU dispatched it with.
 		vuaot::GraphOptions gopt;
 		gopt.cfg = cfg;
@@ -295,10 +293,6 @@ int RunVuAotIr(const std::vector<vu_capture::CaptureRecord>& records,
 	return failures ? 4 : 0;
 }
 
-//------------------------------------------------------------------
-// --vuaot-run
-//------------------------------------------------------------------
-
 #include "arm64/vuaot/VuAotTier.h"
 #include "arm64/vuaot/VuAotRegion.h"
 #include "arm64/vuaot/VuAotLive.h"
@@ -322,9 +316,17 @@ namespace
 		bool trace = false;
 		bool traceOnly = false; // reference arm: trace, never lower
 		u32 blocks = 0;
+		// --vuaot-region: regions may drop the sticky byte of STATUS. The runner has no tripwire, so
+		// they do only while the micro image has no reader of it.
+		bool dropSticky = true;
+		u32 vu = 1;
+		const u8* micro = nullptr;
 
 		BodyCtx(u32 vu, const u8* micro, const VuAotModeOptions& o)
 			: tier(std::make_unique<vuaot::BodyTier>(vu, micro))
+			, dropSticky(o.dropSticky)
+			, vu(vu)
+			, micro(micro)
 		{
 			tier->only = o.lowerOnly;
 			tier->limit = o.lowerLimit;
@@ -360,13 +362,13 @@ namespace
 			}
 		}
 
-		// Installs the hooks of the arm being measured.
 		void Install();
 	};
 
 	bool OnRegion(const vuaot::MvuBlockTrace& b, const vuaot::MvuEmitEnv& env, void* user)
 	{
 		BodyCtx& c = *static_cast<BodyCtx*>(user);
+		c.region->dropSticky = c.dropSticky && !vuaot::RegionTier::MicroReadsSticky(c.micro, c.vu);
 		return c.region->OnCompile(b, env, nullptr);
 	}
 
@@ -516,7 +518,7 @@ namespace
 		return out;
 	}
 
-	// The exactness contract (compiler-design.md 9ab): what a game can observe, field by field.
+	// The exactness contract: what a game can observe, field by field.
 	// `obs` fields must match always; `ring` fields (the four-deep flag copies the recompiler
 	// shadows) must match at a program end and may differ at a budget stop, where the continuation
 	// decides; `other` is everything else in VURegs the engines write (the interpreter's scratch,
@@ -689,7 +691,6 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 			g_traceVals.clear();
 		}
 
-		// vu-aot bodies.
 		BodyCtx ctx(vu, vuRegs[vu].Micro, opts);
 		if (ctx.region)
 			ctx.region->jumpTargets = jumpTargets;
@@ -712,14 +713,15 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 			bailsEntry = bgAfter.bailsEntry - bgBefore.bailsEntry;
 			bailsLoop = bgAfter.bailsLoopHead - bgBefore.bailsLoopHead;
 			stickyDropped = static_cast<u32>(bgAfter.stickyDropped - bgBefore.stickyDropped);
-			stickyImages = static_cast<u32>(bgAfter.stickyImages - bgBefore.stickyImages);
+			stickyImages = static_cast<u32>(bgAfter.stickyKept - bgBefore.stickyKept);
 			statusReaders = static_cast<u32>(bgAfter.statusReaders - bgBefore.statusReaders);
 			stickyReaders = static_cast<u32>(bgAfter.stickyReaders - bgBefore.stickyReaders);
 			stickyDivReaders = static_cast<u32>(bgAfter.stickyDivReaders - bgBefore.stickyDivReaders);
 		}
 		else if (ctx.region)
 		{
-			ctx.region->BailCounts(bailsEntry, bailsLoop);
+			bailsEntry = bgAfter.bailsEntry - bgBefore.bailsEntry;
+			bailsLoop = bgAfter.bailsLoopHead - bgBefore.bailsLoopHead;
 			stickyDropped = ctx.region->StickyDropped();
 			stickyImages = ctx.region->StickyReaderImages();
 			statusReaders = ctx.region->StatusReaders();

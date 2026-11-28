@@ -23,6 +23,7 @@ target_sources(common PRIVATE
 	MemoryInterface.cpp
 	MemorySettingsInterface.cpp
 	MD5Digest.cpp
+	ModuleMap.cpp
 	PrecompiledHeader.cpp
 	Perf.cpp
 	PmuCounters.cpp
@@ -67,6 +68,7 @@ target_sources(common PRIVATE
 	MemoryInterface.h
 	MemorySettingsInterface.h
 	MD5Digest.h
+	ModuleMap.h
 	MRCHelpers.h
 	Path.h
 	PmuCounters.h
@@ -187,7 +189,7 @@ elseif(APPLE)
 elseif(ANDROID)
 	# Android reuses the Linux host layer plus a JNI-backed HTTP downloader
 	# (relocated from the former android core fork). Source wiring only:
-	# validate against a real NDK build. See REFACTOR_STATUS.md.
+	# validate against a real NDK build.
 	target_sources(common PRIVATE
 		Linux/LnxHostSys.cpp
 		Linux/LnxThreads.cpp

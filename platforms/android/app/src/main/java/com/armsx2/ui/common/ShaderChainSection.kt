@@ -143,6 +143,8 @@ fun ShaderChainSection(
     onEnabledChange: (Boolean) -> Unit,
     onPresetChange: (String) -> Unit,
     onParamsChange: (Map<String, Map<String, Float>>) -> Unit,
+    scale: Int,
+    onScaleChange: (Int) -> Unit,
 ) {
     ToggleRow(
         str("renderer.shaderChain.label"),
@@ -162,9 +164,35 @@ fun ShaderChainSection(
         // section would be a row that opens onto an empty list.
         if (preset.isNotBlank()) {
             SettingsDivider()
+            ShaderScaleRow(scale, onScaleChange)
+            SettingsDivider()
             ShaderParamPicker(preset, params, onParamsChange, onPresetChange)
         }
     }
+}
+
+/** What Shader Resolution offers, in percent of full size; see Settings.shaderChainScale. */
+private val SHADER_SCALES = listOf(100, 75, 67, 50)
+
+/**
+ * The share of full size the chain runs at, the game's picture going in and the chain's coming
+ * out, before it is scaled up to the screen. Saved through the caller's tier like the rows above;
+ * the renderer reads it each frame.
+ */
+@Composable
+private fun ShaderScaleRow(scale: Int, onScaleChange: (Int) -> Unit) {
+    val change = androidx.compose.runtime.rememberUpdatedState(onScaleChange)
+    // A value set by hand in a config file shows as the nearest choice at or below it.
+    val index = SHADER_SCALES.indexOf(scale).takeIf { it >= 0 }
+        ?: SHADER_SCALES.indexOfFirst { it <= scale }.takeIf { it >= 0 }
+        ?: SHADER_SCALES.lastIndex
+    com.armsx2.ui.settings.SegmentedRow(
+        label = str("renderer.shaderChain.scale.label"),
+        options = SHADER_SCALES.map { "$it%" },
+        selectedIndex = index,
+        description = str("renderer.shaderChain.scale.description"),
+        field = "shaderChainScale",
+    ) { i -> change.value(SHADER_SCALES[i]) }
 }
 
 /**
@@ -583,9 +611,8 @@ private fun ShaderPresetRow(
  *  actually find in a file manager). That helper resolves through assetCopyRoot, like the
  *  texture / cache / memcard folders, so this follows a moved data folder.
  *
- *  Blocking I/O — call it off the UI thread. Usually one small file read: the list and the
- *  pass counts come from [ShaderIndex], which only walks and reads the whole tree when its
- *  index is missing or out of date. */
+ *  Blocking I/O: call it off the UI thread. Usually one small file read; [ShaderIndex]
+ *  walks the whole tree only when its index is missing or out of date. */
 private fun scanShaderPresets(context: Context): ShaderScan {
     val root = ShaderRepo.shadersRoot(context)
     if (!root.isDirectory) return ShaderScan(root.absolutePath, emptyShaderDirectory())

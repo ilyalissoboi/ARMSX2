@@ -6,8 +6,8 @@ import unittest
 
 from ios_source import SWIFT, at, block, read
 
-IMPORTER = SWIFT / "Models/ShaderPackImporter.swift"
-SECTION = SWIFT / "Views/Settings/ShaderChainSection.swift"
+IMPORTER = SWIFT / "Shaders/ShaderPackImporter.swift"
+SECTION = SWIFT / "Shaders/ShaderChainSection.swift"
 
 
 def packs(text):

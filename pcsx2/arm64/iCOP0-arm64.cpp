@@ -73,9 +73,15 @@ void recBC0F()
 		SaveBranchState();
 		recompileNextInstruction(true, false);
 	}
+	// Both arms charge the full accrual: SetBranchImm's scaleblockcycles_clear
+	// consumes s_nBlockCycles, and the swapped path has no LoadBranchState to
+	// restore it.
+	const u32 fork_cycles = s_nBlockCycles;
 	SetBranchImm(branchTo);
 
 	recBindBC0Label();
+	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -97,9 +103,15 @@ void recBC0T()
 		SaveBranchState();
 		recompileNextInstruction(true, false);
 	}
+	// Both arms charge the full accrual: SetBranchImm's scaleblockcycles_clear
+	// consumes s_nBlockCycles, and the swapped path has no LoadBranchState to
+	// restore it.
+	const u32 fork_cycles = s_nBlockCycles;
 	SetBranchImm(branchTo);
 
 	recBindBC0Label();
+	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -148,7 +160,9 @@ REC_FUNC(TLBWR);
 // their registers.
 void recERET()
 {
+	const u32 eret_pc = pc - 4; // pc is past the ERET
 	recBranchCallNoGprWrite(Interp::ERET, 0);
+	recEmitEretTargetCheck(eret_pc);
 }
 
 void recEI()

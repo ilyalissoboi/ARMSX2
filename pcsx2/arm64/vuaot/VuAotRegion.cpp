@@ -25,19 +25,15 @@ namespace vuaot
 	{
 		constexpr int kCMax = 25, kCMin = 26;
 		constexpr int kCyclesReg = 28;
-		// A bail record: PC (u32), the signed distance from the record to the
-		// region's one microProgram word (s32), the block's microBlock (its
-		// pipeline state), then the address of microVU's own code for the block
-		// once compiled.
-		constexpr s32 kBailSlot = 16;
-		constexpr u32 kBailRecordSize = 24;
+		// A node has two slots of the placement: its microBlock (the pipeline
+		// state a bail compiles from, the jump cache of its JR/JALR), then the
+		// address of microVU's own code for the block once a bail has compiled it.
+		constexpr s32 kBailSlot = 8;
 		constexpr int kMemBaseReg = 27;
 		constexpr int kVHomeRegs[] = {31, 30, 29, 27, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15};
 		constexpr int kGHomeRegs[] = {26, 15, 14, 13, 12, 11};
 		// With the sticky accumulators (LowerEnv::stickyAcc) these registers, the
-		// top of the allocation pools, are theirs for the whole region. (Taken from
-		// the home lists instead they cost the loops more than the accumulators
-		// saved: the homes they displaced were read in every block.)
+		// top of the allocation pools, are reserved for the whole region.
 		constexpr int kSaZReg = 14, kSaSReg = 13, kStkReg = 10;
 
 		// The ring slot holding a block's newest STATUS instance when it is entered
@@ -147,8 +143,8 @@ namespace vuaot
 			void* blk = nullptr;
 			u32 clamped[33] = {}; // clamped uses of each incoming vector register (NodeLowering::Check)
 			std::unique_ptr<NodeLowering> low; // analysed lowering of fn (refers to fn: Nodes do not move)
-			LiveSet liveOut;                   // variables live at the node's end (milestone 8)
-			LiveSet liveIn;                    // variables live at the node's head
+			LiveSet liveOut;
+			LiveSet liveIn;
 			// What the node's operations and its end read of the incoming state, and what its
 			// end writes (a value that is not the variable's own incoming one). `useAll` is
 			// microVU's reading of the block; `useNoChain` leaves out a status update's read of
@@ -162,18 +158,19 @@ namespace vuaot
 			// Checkpoints: what a bail to microVU's block for this node needs exact (see
 			// ComputeHandoffMasks). All variables unless the ring instances the block hides are dead.
 			LiveSet bailMask;
-			int map = 0;                       // its home map (maps_)
+			int map = 0;
 			int taken = 0x7fffffff, fall = 0x7fffffff; // >= 0: node; < 0: exit -(k+1)
 			std::vector<std::pair<u32, int>> jumps;    // JR/JALR: recorded target PC -> node / exit
 			a64::Label head;
 			void* entry = nullptr;
-			// Milestone 8: the cycle budget is tested only at checkpoints (loop
-			// heads) and at entries from microVU, against what the run can
-			// spend before the next test; short of it, the run goes on in
-			// microVU's own code for this block (bail).
+			// The cycle budget is tested only at checkpoints (loop heads) and at
+			// entries from microVU, against what the run can spend before the next
+			// test; short of it, the run goes on in microVU's own code for this
+			// block (bail).
 			bool checkpoint = false;
 			u32 need = 1;                  // budget that guarantees no microVU test fails before the next test
-			a64::Label bail, rec;
+			a64::Label bail, entryBail;
+			u32 slot = 0; // the first of the node's two placement slots
 			// Variant merging (RegionTier::merge): the node whose body this one runs (itself
 			// unless `alias`). An alias keeps its identity (block, key, entry stub, bail record)
 			// and nothing else: the region's analyses and its code see only its representative.
@@ -198,10 +195,10 @@ namespace vuaot
 		RegionTier& t_;
 		const MvuEmitEnv& env_;
 		LowerEnv le_;
-		bool acc_ = false; // sticky STATUS accumulation in this region
+		bool acc_ = false;
 		std::vector<std::unique_ptr<Node>> nodes_;
 		std::vector<std::unique_ptr<Exit>> exits_;
-		std::vector<HomeMap> maps_; // per map: the homes its nodes keep variables in (milestone 10)
+		std::vector<HomeMap> maps_; // per map: the homes its nodes keep variables in
 		bool hasMem_ = false;
 
 		ir::BuildOptions BuildOpts() const
@@ -212,13 +209,14 @@ namespace vuaot
 			bo.clampExtra = env_.clampExtra;
 			bo.clampSign = env_.clampSign;
 			bo.dropSticky = le_.dropSticky;
+			bo.rootRelative = true;
+			bo.rootPair = env_.rootPC / 8;
 			bo.remapAtLeave = true;
 			bo.regionEnds = true;
 			return bo;
 		}
 
-		// Builds the node's IR and checks it lowers; `clamped`: its clamped uses
-		// of incoming vector registers, for the home choice.
+		// Builds the node's IR and checks that it lowers.
 		bool Lowerable(BlockResult& br, Node& n) const
 		{
 			if (!Internal(br))
@@ -323,15 +321,14 @@ namespace vuaot
 		nodes_[id]->taken = t;
 	}
 
-	// Milestone 8: where the cycle budget is tested. microVU tests it at every
-	// block's entry (mVUtestCycles: break when it is below 1, then spend the
-	// block's cycles). A run that starts a stretch of blocks with at least
-	// the most any path through the stretch spends before its last block,
-	// plus one, passes every one of those tests, so only the stretch's head
-	// needs one. Stretches end at checkpoints, the targets of the region's
-	// back edges (every cycle passes through one), and at exits, where
-	// microVU's own blocks test again. Every entry from microVU is tested the
-	// same way.
+	// Where the cycle budget is tested. microVU tests it at every block's entry
+	// (mVUtestCycles: break when it is below 1, then spend the block's cycles).
+	// A run that starts a stretch of blocks with at least the most any path
+	// through the stretch spends before its last block, plus one, passes every
+	// one of those tests, so only the stretch's head needs one. Stretches end at
+	// checkpoints (the targets of the region's back edges, so every cycle passes
+	// through one) and at exits, where microVU's own blocks test again. Every
+	// entry from microVU is tested the same way.
 	void RegionBuilder::PlanChecks()
 	{
 		const size_t NN = nodes_.size();
@@ -486,25 +483,18 @@ namespace vuaot
 		return true;
 	}
 
-	// Variant merging (RegionTier::merge). Two nodes may share one body when the body would be
-	// the same code and every link out of it goes to the same place: the coarsest partition of
-	// the nodes in which the members of a class have the same IR (SameCode) and, link by link,
-	// successors in one class (or the same exit). A class's members then run the same
-	// instructions, charge the same cycles and leave through the same links, whichever variant
-	// the run entered; so the body of its first member serves them all. What stays per node is
-	// its identity: its entry stub (the budget test against the class's need and the home
-	// loader, then the shared body), its bail record (an entry's budget bail resumes microVU's
-	// code for its own block) and its registration in microVU's block manager, which the walk
-	// has already made, unchanged.
+	// Variant merging (RegionTier::merge). Nodes share one body when they have the same
+	// IR (SameCode) and, link by link, their successors are in one class (or are the
+	// same exit): the coarsest partition with that property. The first member's body
+	// serves the whole class; each node keeps only its entry stub, its bail record (an
+	// entry's budget bail resumes microVU's code for its own block) and its
+	// registration in microVU's block manager.
 	//
-	// A node whose body names its own block cannot share: a loop head (its budget bail resumes
-	// microVU's code for that block, entered with its key) and a JR/JALR with run-time targets
-	// (its tail is microVU's jump cache for the block, and the key it compiles targets with).
-	// They stay classes of one. Every cycle of the region passes through a loop head, so no
-	// loop's nodes merge with another loop's, and the loop heads PlanChecks found stay valid
-	// for the merged graph: every cycle of it is the image of a cycle of the original. The
-	// class's need (PlanChecks) is part of the first split; members of a class have equal needs
-	// anyway, since their successors are pairwise in one class.
+	// A loop head (its budget bail resumes microVU's code for its own block) and a
+	// JR/JALR with run-time targets (its tail uses microVU's jump cache for its block)
+	// name their own block, so they stay classes of one. Every cycle passes through a
+	// loop head, so the loop heads PlanChecks found stay valid for the merged graph.
+	// The class's need (PlanChecks) is part of the first split.
 	void RegionBuilder::MergeVariants()
 	{
 		const size_t NN = nodes_.size();
@@ -713,20 +703,20 @@ namespace vuaot
 		}
 	}
 
-	// A bail at a checkpoint hands the run to microVU's own code for the node's block, and
-	// microVU's code carries on through its blocks from there. Under the exactness contract
-	// (exactness-contract.md) the flag-ring copies it hands over only have to be the ones that
-	// code can still READ: the copies that, on some path from the head, a reader or the first
-	// status update of a chain reads before anything overwrites them, and all twelve wherever the
-	// continuation leaves the region (a link out, a JR fallback), since what follows there is not
-	// analysed. A program end overwrites the whole ring with its broadcast, so only the copies
-	// it keeps (fS, fM, fC) survive to it. Nothing else of the ring is ever read: a run that stops
-	// after the bail saves the other copies as they are, stale, and the next dispatch resumes in a
-	// block that overwrites them before it reads them.
+	// A bail at a checkpoint hands the run to microVU's own code for the node's block,
+	// which carries on through its blocks from there. The flag-ring copies handed over
+	// only have to be the ones that code can still READ: those that, on some path from
+	// the head, a reader or the first status update of a chain reads before anything
+	// overwrites them. Where the continuation leaves the region (a link out, a JR
+	// fallback) all twelve are live, since what follows is not analysed. A program end
+	// overwrites the whole ring with its broadcast, so only the copies it keeps (fS,
+	// fM, fC) survive to it. The other copies are saved as they are, stale, and the
+	// next dispatch resumes in a block that overwrites them before it reads them.
 	//
-	// The analysis is the region's own liveness over the ring bits alone, with microVU's reads
-	// (useAll: the status chain's read of the previous instance included) and with a link into a
-	// checkpoint an ordinary edge, since microVU's continuation passes through the same blocks.
+	// The analysis is the region's liveness over the ring bits alone, with microVU's
+	// reads (useAll: the status chain's read of the previous instance included) and a
+	// link into a checkpoint as an ordinary edge, since microVU's continuation passes
+	// through the same blocks.
 	void RegionBuilder::ComputeHandoffMasks()
 	{
 		const LiveSet ring = RingBits();
@@ -790,12 +780,11 @@ namespace vuaot
 		}
 	}
 
-	// Milestone 8: which variables each node's end must hand on. Between the
-	// budget tests nothing outside the region sees the state, so a final value
-	// that every path overwrites before the next observation is dead: the
-	// observations are exits to microVU (links, JR fallbacks, program ends)
-	// and the heads of checkpoints (a bail there hands the run to microVU's block,
-	// which needs what ComputeHandoffMasks says).
+	// Which variables each node's end must hand on. Between the budget tests nothing
+	// outside the region sees the state, so a final value that every path overwrites
+	// before the next observation is dead. The observations are exits to microVU
+	// (links, JR fallbacks, program ends) and the heads of checkpoints (a bail there
+	// hands the run to microVU's block, which needs what ComputeHandoffMasks says).
 	void RegionBuilder::ComputeLiveness()
 	{
 		using namespace ir;
@@ -833,7 +822,6 @@ namespace vuaot
 			};
 			if (n.br.endKind == BlockEnd::EBit)
 			{
-				// A program end hands microVU one instance of each flag.
 				observe[i] = 1;
 				if (n.fn.end.valid)
 				{
@@ -1093,7 +1081,7 @@ namespace vuaot
 		// What a home saves: one load per node that reads the variable's
 		// incoming value and one store per node that writes it. What a clamped
 		// home saves: the clamp (two instructions) in each node that clamps the
-		// incoming value (a node clamps a value once, milestone 5).
+		// incoming value (a node clamps a value once).
 		// Blocks inside a loop (a cycle of region links) count eight times.
 		const size_t NN = nodes_.size();
 		std::vector<u32> weight(NN, 1);
@@ -1102,9 +1090,9 @@ namespace vuaot
 			std::vector<u8> cyclic;
 			int ncomp = 0;
 			FindLoops(comp, cyclic, ncomp);
-			// Milestone 10: each loop (a cyclic strongly connected component)
-			// gets its own homes, chosen for its own nodes; the rest share one
-			// map. Links between maps transfer the live variables.
+			// Each loop (a cyclic strongly connected component) gets its own
+			// homes, chosen for its own nodes; the rest share one map. Links
+			// between maps transfer the live variables.
 			std::vector<int> compMap(ncomp, -1);
 			int nmaps = 1;
 			for (size_t i = 0; i < NN; i++)
@@ -1433,20 +1421,45 @@ namespace vuaot
 		const s32 cyclesOff = env_.offCycles;
 		a64::Label bailEntry, bailCompile, entryBail, bailGo;
 		std::vector<a64::Label> loadAll(maps_.size()), exitAll(maps_.size());
+		// The placement's slots: two per node, in node order (the root's first),
+		// then the program.
+		for (auto& np : nodes_)
+			np->slot = env_.addNodeSlots(env_.vuIndex, np->blk);
+		const u32 programSlot = env_.addProgramSlot(env_.vuIndex);
+		// w1 = the node's first slot number, and above it the node's distance
+		// from the root in pairs: what the bail needs to find the node's block
+		// and its address in the copy that is running.
+		const auto bailWord = [&](const Node& n) {
+			const u8* const at = armGetCurrentCodePointer();
+			{
+				vixl::ExactAssemblyScope scope(armAsm, 8);
+				armAsm->movz(a64::w1, n.slot);
+				armAsm->movk(a64::w1, ((n.pc - env_.rootPC) / 8) & 0x7ff, 16);
+			}
+			if (env_.noteSlotMovz)
+				env_.noteSlotMovz(at);
+		};
 		// Entries from microVU (the root's is where microVU is compiling): the
-		// budget test, then the node's head address in x8 and the shared home
-		// loader.
-		// An alias's entry is its own (its bail record names its own block) and runs its
+		// placement's entry stub, the budget test, then the node's head address
+		// in x8 and the shared home loader.
+		// An alias's entry is its own (its bail goes to its own block) and runs its
 		// representative's body.
 		for (size_t i = 0; i < nodes_.size(); i++)
 		{
 			Node& n = *nodes_[i];
 			Node& r = *nodes_[n.rep];
 			n.entry = armGetCurrentCodePointer();
-			armAsm->Adr(a64::x1, &n.rec);
+			{
+				vixl::ExactAssemblyScope scope(armAsm, 12);
+				armAsm->movz(a64::w9, env_.placeWord & 0xffff);
+				armAsm->movk(a64::w9, env_.placeWord >> 16, 16);
+				armAsm->str(a64::w9, a64::MemOperand(a64::x24, env_.offPlace));
+			}
+			if (env_.notePlaceStub)
+				env_.notePlaceStub(static_cast<const u8*>(n.entry));
 			armAsm->Ldr(W(8), a64::MemOperand(a64::x24, cyclesOff));
 			armAsm->Cmp(W(8), r.need);
-			armAsm->B(&entryBail, a64::lt);
+			armAsm->B(&n.entryBail, a64::lt);
 			if (acc_)
 			{
 				// microVU hands over every STATUS instance whole: the chain starts
@@ -1459,7 +1472,6 @@ namespace vuaot
 			armAsm->Adr(a64::x8, &r.head);
 			armAsm->B(&loadAll[r.map]);
 		}
-		// Bodies.
 		for (size_t i = 0; i < nodes_.size(); i++)
 		{
 			Node& n = *nodes_[i];
@@ -1544,20 +1556,23 @@ namespace vuaot
 			if (!n.checkpoint || n.alias)
 				continue;
 			armAsm->Bind(&n.bail);
-			armAsm->Adr(a64::x1, &n.rec);
+			bailWord(n);
 			armAsm->Adr(a64::x8, &bailEntry);
 			armAsm->B(&exitAll[n.map]);
 		}
-		// Shared: the record in x1, state in microVU's locations. A bail is counted in the
-		// program (data on the heap: the code cache is not written from generated code):
-		// [0] a budget test at an entry from microVU, [1] one at a loop head.
+		for (auto& np : nodes_)
+		{
+			armAsm->Bind(&np->entryBail);
+			bailWord(*np);
+			armAsm->B(&entryBail);
+		}
+		// Shared: the node's bail word in w1, state in microVU's locations. A bail is
+		// counted in microVU: [0] a budget test at an entry from microVU, [1] one at a
+		// loop head.
 		const auto countBail = [&](int which) {
-			armAsm->Ldrsw(a64::x9, a64::MemOperand(a64::x1, 4)); // distance to the program word
-			armAsm->Add(a64::x9, a64::x1, a64::x9);
-			armAsm->Ldr(a64::x9, a64::MemOperand(a64::x9));
-			armAsm->Ldr(a64::x10, a64::MemOperand(a64::x9, env_.offProgBails + 8 * which));
+			armAsm->Ldr(a64::x10, a64::MemOperand(a64::x24, env_.offBails + 8 * which));
 			armAsm->Add(a64::x10, a64::x10, 1);
-			armAsm->Str(a64::x10, a64::MemOperand(a64::x9, env_.offProgBails + 8 * which));
+			armAsm->Str(a64::x10, a64::MemOperand(a64::x24, env_.offBails + 8 * which));
 		};
 		armAsm->Bind(&entryBail);
 		countBail(0);
@@ -1565,6 +1580,15 @@ namespace vuaot
 		armAsm->Bind(&bailEntry);
 		countBail(1);
 		armAsm->Bind(&bailGo);
+		// x10 = the running placement's slots, x1 = the node's pair of them, w2 = the
+		// node's distance from the root.
+		armAsm->Ldr(a64::w9, a64::MemOperand(a64::x24, env_.offPlace));
+		armAsm->Ldr(a64::x10, a64::MemOperand(a64::x24, env_.offPlaceSlots));
+		armAsm->Lsr(a64::w9, a64::w9, 11);
+		armAsm->Add(a64::x10, a64::x10, a64::Operand(a64::x9, a64::LSL, 3));
+		armAsm->Lsr(a64::w2, a64::w1, 16);
+		armAsm->And(a64::w1, a64::w1, 0xffff);
+		armAsm->Add(a64::x1, a64::x10, a64::Operand(a64::x1, a64::LSL, 3));
 		armAsm->Ldr(a64::x0, a64::MemOperand(a64::x1, kBailSlot));
 		armAsm->Cbz(a64::x0, &bailCompile);
 		armAsm->Br(a64::x0);
@@ -1598,10 +1622,21 @@ namespace vuaot
 			EmitClampHomes(maps_[m], le_);
 			armAsm->Br(a64::x8);
 		}
-		// Shared: compile microVU's code for a bailed block (record in x1)
-		// and enter it, qmmPQ and the clamp bounds kept across the call.
+		// Shared: compile microVU's code for a bailed block (its slots in x1, its
+		// distance from the root in w2, the placement's slots in x10) and enter it,
+		// qmmPQ and the clamp bounds kept across the call.
 		armAsm->Bind(&bailCompile);
 		armAsm->Str(a64::q28, a64::MemOperand(a64::x24, env_.offNeonBackup + 28 * 16));
+		{
+			const u8* const at = armGetCurrentCodePointer();
+			{
+				vixl::ExactAssemblyScope scope(armAsm, 4);
+				armAsm->movz(a64::w3, programSlot);
+			}
+			if (env_.noteSlotMovz)
+				env_.noteSlotMovz(at);
+			armAsm->Ldr(a64::x3, a64::MemOperand(a64::x10, a64::x3, a64::LSL, 3));
+		}
 		armAsm->Mov(a64::w0, env_.vuIndex);
 		armEmitCall(reinterpret_cast<const void*>(env_.bailTarget));
 		armAsm->Ldr(a64::q28, a64::MemOperand(a64::x24, env_.offNeonBackup + 28 * 16));
@@ -1622,31 +1657,6 @@ namespace vuaot
 				continue;
 			armAsm->Bind(&e->jump);
 			armAsm->B(&e->far);
-		}
-		// Bail records (data): the region's program word, then one record per node.
-		const u8* programWord = nullptr;
-		{
-			vixl::ExactAssemblyScope scope(armAsm, 8);
-			programWord = armGetCurrentCodePointer();
-			armAsm->dc64(reinterpret_cast<u64>(env_.program));
-		}
-		if (env_.noteDataWord)
-			env_.noteDataWord(programWord, reinterpret_cast<u64>(env_.program));
-		for (auto& np : nodes_)
-		{
-			Node& n = *np;
-			armAsm->Bind(&n.rec);
-			const u8* record;
-			{
-				vixl::ExactAssemblyScope scope(armAsm, kBailRecordSize);
-				record = armGetCurrentCodePointer();
-				armAsm->dc32(n.pc);
-				armAsm->dc32(static_cast<u32>(static_cast<s32>(programWord - record)));
-				armAsm->dc64(reinterpret_cast<u64>(n.blk));
-				armAsm->dc64(0); // (the bail slot: microVU's code for the block, written at run time)
-			}
-			if (env_.noteDataWord)
-				env_.noteDataWord(record + 8, reinterpret_cast<u64>(n.blk));
 		}
 		regionEnd = armGetCurrentCodePointer();
 	}
@@ -1690,7 +1700,11 @@ namespace vuaot
 		armAsm->Mov(a64::w11, W(20 + e.fS));
 		armEmitCall(env_.endFlagsB);
 		armAsm->Add(a64::x8, a64::x19, static_cast<s32>(offsetof(VURegs, VI) + REG_TPC * sizeof(REG_VI)));
-		armAsm->Mov(a64::w9, e.tpc);
+		// TPC: the placement's root plus the end's distance from it, wrapped as the VU wraps it.
+		armAsm->Ldr(a64::w9, a64::MemOperand(a64::x24, env_.offPlace));
+		if (const u32 dist = ((e.tpc - env_.rootPC) / 8) & 0x7ff)
+			armAsm->Add(a64::w9, a64::w9, dist);
+		armAsm->Ubfiz(a64::w9, a64::w9, 3, 11);
 		armAsm->Str(a64::w9, a64::MemOperand(a64::x8));
 		if (!env_.threadVU1)
 		{
@@ -1709,10 +1723,17 @@ namespace vuaot
 		Node& n = *nodes_[idx];
 		// normJumpCompile's probe records every jump's target in start_pc.
 		if (!n.jumps.empty())
+		{
 			armAsm->Str(W(8), a64::MemOperand(a64::x19, static_cast<s32>(offsetof(VURegs, start_pc))));
+			// w16 = how many pairs the target is behind the placement's root, mod 2048:
+			// a recorded target is that distance in every copy of the routine.
+			armAsm->Ldr(a64::w16, a64::MemOperand(a64::x24, env_.offPlace));
+			armAsm->Sub(a64::w16, a64::w16, a64::Operand(W(8), a64::LSR, 3));
+			armAsm->And(a64::w16, a64::w16, 0x7ff);
+		}
 		for (const auto& j : n.jumps)
 		{
-			armAsm->Cmp(W(8), j.first);
+			armAsm->Cmp(a64::w16, ((env_.rootPC - j.first) / 8) & 0x7ff);
 			armAsm->B(Target(idx, j.second), a64::eq);
 		}
 		armAsm->Str(W(8), a64::MemOperand(a64::x24, env_.offBranch));
@@ -1756,15 +1777,7 @@ namespace vuaot
 		if (nodes_.size() == 1 && !selfLink)
 			return t_.Decline("single block, no loop", why);
 
-		PlanChecks();
-		// (after PlanChecks: loop heads stay alone in their classes)
-		if (t_.merge)
-			MergeVariants();
-		for (auto& np : nodes_)
-			if (!np->alias)
-				ScanUseDef(*np);
-		ComputeHandoffMasks();
-		t_.NoteProgram(env_.program, env_.offProgBails);
+		u32 ownSticky = 0;
 		for (const auto& np : nodes_)
 			for (const InstPair& ip : np->br.insts)
 			{
@@ -1773,11 +1786,38 @@ namespace vuaot
 				{
 					t_.statusReaders_++;
 					if (ip.lower.imm12 & 0xFC0)
-						t_.stickyReaders_++;
+						ownSticky++;
 					if (ip.lower.imm12 & 0xC00) // (the sticky I / D bits, the divides')
 						t_.stickyDivReaders_++;
 				}
 			}
+		t_.stickyReaders_ += ownSticky;
+		// The sticky byte is dropped only while none of the region's own nodes reads it.
+		// (The nodes were built with the drop; the ones of a region that reads it are
+		// built again without.)
+		if (le_.dropSticky && ownSticky)
+		{
+			le_.dropSticky = false;
+			le_.dropStickyMutation = 0;
+			t_.stickyReaderImages_++;
+			for (auto& np : nodes_)
+			{
+				np->fn = ir::BuildNodeLocal(np->br, BuildOpts());
+				if (!NodeLowering::Lowerable(np->fn, le_))
+					return t_.Decline("node not lowerable with the sticky byte", why);
+			}
+		}
+		else if (le_.dropSticky)
+			t_.stickyDropped_++;
+
+		PlanChecks();
+		// (after PlanChecks: loop heads stay alone in their classes)
+		if (t_.merge)
+			MergeVariants();
+		for (auto& np : nodes_)
+			if (!np->alias)
+				ScanUseDef(*np);
+		ComputeHandoffMasks();
 		acc_ = t_.stickyAcc && !le_.dropSticky && WantsAcc();
 		for (int pass = 0; pass < 2; pass++)
 		{
@@ -1930,27 +1970,6 @@ namespace vuaot
 		return false;
 	}
 
-	void RegionTier::NoteProgram(const void* program, s32 off)
-	{
-		if (!program)
-			return;
-		for (const auto& p : progs_)
-			if (p.first == program)
-				return;
-		progs_.push_back({program, off});
-	}
-
-	void RegionTier::BailCounts(u64& entry, u64& loopHead) const
-	{
-		entry = loopHead = 0;
-		for (const auto& p : progs_)
-		{
-			const u64* c = reinterpret_cast<const u64*>(static_cast<const u8*>(p.first) + p.second);
-			entry += c[0];
-			loopHead += c[1];
-		}
-	}
-
 	bool RegionTier::Decline(const std::string& why, std::string* out)
 	{
 		declined_[why]++;
@@ -1986,7 +2005,7 @@ namespace vuaot
 			return Decline("clamp mode 4", why);
 		if (env.xgkickHack || env.ibitHack || env.overflowHack || env.addSubHack || env.vuSyncHack)
 			return Decline("gamefix", why);
-		if (!env.searchBlock || !env.bailTarget || !env.emitJumpTail)
+		if (!env.searchBlock || !env.bailTarget || !env.emitJumpTail || !env.addNodeSlots || !env.addProgramSlot)
 			return Decline("no region support in microVU", why);
 		if (maxRegions >= 0 && static_cast<s32>(regions_) >= maxRegions)
 			return Decline("bisect", why);
@@ -2007,23 +2026,14 @@ namespace vuaot
 		le.softwareFlush = env.softwareFlush;
 		le.schedule = schedule;
 		le.vuMemPinned = env.vuMemPinned;
-		if (dropSticky)
-		{
-			// (counted whatever the flag hack: the census of the premise)
-			const bool readsSticky = ImageReadsSticky();
-			if (readsSticky)
-				stickyReaderImages_++;
-			else
-			{
-				// Owner decision j (2026-10-14): the flag hack on or off. With it off microVU's
-				// sticky bits are exact and the final STATUS of a program loses them here; the live
-				// tier's tripwire (microVU_VuAot-arm64.inl) turns `dropSticky` off for the rest of the
-				// session when a reader of those bits turns up.
-				le.dropSticky = true;
-				le.dropStickyMutation = dropStickyMutation;
-				stickyDropped_++;
-			}
-		}
+		le.offPlace = env.offPlace;
+		// Applies with the flag hack on or off. With it off microVU's sticky bits are
+		// exact, so the final STATUS of a program loses them here. A region whose own
+		// nodes read them keeps them (RegionBuilder::Run). For a reader anywhere else,
+		// the live tier's tripwire (microVU_VuAot-arm64.inl) turns `dropSticky` off for
+		// the rest of the session.
+		le.dropSticky = dropSticky;
+		le.dropStickyMutation = dropSticky ? dropStickyMutation : 0;
 		RegionBuilder rb(*this, env, le);
 		return rb.Run(br, why);
 	}

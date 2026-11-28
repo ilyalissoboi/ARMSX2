@@ -30,8 +30,10 @@ import org.json.JSONObject
  *   4. Surface a widget in the appropriate Settings tab.
  */
 /** One DEV9 internal-DNS host override: [url] resolves to [ip] when DNS mode = Internal.
- *  Used for private/fan servers (e.g. obsrv for RE Outbreak) that redirect specific hostnames. */
+ *  Used for private/fan servers (e.g. obsrv for RE Outbreak) that redirect specific hostnames.
+ *  [name] is the player's own label for the entry, the core's Desc. */
 data class Dev9HostMapping(
+    val name: String = "",
     val url: String = "",
     val ip: String = "0.0.0.0",
     val enabled: Boolean = true,
@@ -119,13 +121,20 @@ data class CpuSettings(
      *  so testers can A/B games which dislike MTVU. */
     val mtvu: Boolean = true,
     /** EmuCore/Speedhacks/iopThread — runs the IOP (the PS2's I/O processor: sound, disc, controllers
-     *  and memory cards) on its own thread beside the EE. Off by default. The core turns it back off by
-     *  itself on a device without spare performance cores, for PS1 games, arcade games and while an IOP
+     *  and memory cards) on its own thread beside the EE. This plain default is off; a new install and a Reset take
+     *  the device's (DeviceTier.iopThreadDefault: on where the performance tier is two or three cores), and an older
+     *  install is moved once (ConfigStore.migrateIopThreadNarrowTier). The game database turns it on for a few games
+     *  that need it (God of War, God of War II, Shadow of the Colossus). The core turns it off by itself on a device
+     *  with fewer than two performance cores or too few cores in total, for PS1 games, arcade games and while an IOP
      *  breakpoint is set, so the switch can stay on everywhere. */
     val iopThread: Boolean = false,
     /** EmuCore/Speedhacks/iopThreadLag — how many EE cycles the EE may run ahead of the IOP thread before
-     *  it waits for it. Advanced. The core clamps it to 4096..196608; keep the pickers inside that. */
-    val iopThreadLag: Int = 24576,
+     *  it waits for it. Advanced. The core clamps it to 4096..9830400 (two frames); keep the pickers inside that.
+     *  The default is one frame, 4915200 cycles (IopThread::kDefaultSettingLag in IopThreadMode.h); the core pulls
+     *  the bound back to 24576 by itself at the moments the EE is waiting on the IOP. A save that still holds the
+     *  old default, 24576, is moved to the new one once (ConfigStore.migrateIopThreadLag); any other saved value
+     *  stays as it was saved. */
+    val iopThreadLag: Int = 4915200,
     /** EmuCore/CPU/Recompiler/EnableVUAot — vu-aot, the VU1 ahead-of-time compiler. Programs that run often
      *  are recompiled in the background above microVU, and the compiled VU code is kept on disk (the VU
      *  program cache comes up with it) so the next launch starts with it. On by default. Turning it off
@@ -171,6 +180,9 @@ data class CpuSettings(
      *  signal handler). Disabling falls back to the slow VTLB read/write
      *  path on every memory op. */
     val enableFastmem: Boolean = true,
+    /** EmuCore/CPU/ExtraMemory — Extended RAM: 128MB EE and 8MB IOP memory, as on a development
+     *  console. Applied when a game boots or resets, not while it runs. */
+    val extraMemory: Boolean = false,
 
     // ---- macOS/PCSX2 ARM64 backend compatibility flags ----
     // Hidden from UI and forced on. Kept only so older JSON/INI/per-game blobs
@@ -276,6 +288,21 @@ data class AudioSettings(
      *  can't keep up even with NEON reverb; default off = full reverb. Applies
      *  live (read per-sample in MixCore). */
     val spu2LightweightMix: Boolean = false,
+
+    // ---- Microphone (emulated USB mic on port 0) ----
+    /** The microphone a singing game is given: 0 = Off, 1 = Standard (one microphone),
+     *  2 = SingStar (two singers, one microphone each). Emulated as the core's "singstar"
+     *  USB device; takes effect when a game starts. */
+    val micType: Int = 0,
+    /** Player 1's / the single microphone, a MicDevices name ("builtin", "usb:<product>", ...);
+     *  "Default" is the microphone Android picks (a USB one when plugged in). */
+    val micDevice1: String = "Default",
+    /** The second singer's microphone (SingStar only), same naming; empty = none. */
+    val micDevice2: String = "",
+    /** Input gain for the microphone, in decibels (0 = unity). The handheld's built-in mic is quieter than
+     *  the dynamic capsule SingStar games were tuned for, so a game may need its input boosted; takes
+     *  effect when a game starts. */
+    val micLevel: Int = 0,
 )
 
 /** Patches, cheats, boot options, RetroAchievements and the other EmuCore toggles. Part of [Settings]. */
@@ -572,10 +599,15 @@ data class OutputSettings(
     /** EmuCore/GS/CustomAspectRatio — width/height used when [aspectRatio] is 8 (Custom).
      *  A ratio rather than separate W/H so any value is expressible; clamped 0.5..5.0 natively. */
     val customAspectRatio: Float = 16f / 9f,
+    /** EmuCore/GS/StretchY — vertical stretch of the picture in percent (10..300, 100 = none).
+     *  With integer scaling it fills the height the whole-number scale leaves. A float natively. */
+    val stretchY: Int = 100,
     /** Host graphics API: "auto" / "opengl" / "vulkan" / "software". Applied via
      *  the renderer JNI helpers on (re)launch; per-game so each title can pick its
-     *  own backend. Seeded from the legacy global "renderer" pref on first load. */
-    val renderer: String = "auto",
+     *  own backend. Seeded from the legacy global "renderer" pref on first load.
+     *  Vulkan by default; a new install on a device without Vulkan 1.1 starts on Auto
+     *  instead (ConfigStore.freshInstallSettings). Saved settings keep what they hold. */
+    val renderer: String = "vulkan",
     /** Internal resolution multiplier (0.25..5.0; 1.0 = native). Applied live via
      *  the GS upscale helper; per-game so each title keeps its own. Seeded from the
      *  legacy global "upscaleFloat" pref on first load. */
@@ -598,6 +630,15 @@ data class OutputSettings(
      *  clamshell controllers (Backbone-style) open the screen downward, so a centred image sits
      *  too low. Applied live via NativeApp.setLandscapeRenderTop; only affects a landscape window. */
     val landscapeRenderTop: Boolean = false,
+    /** Side-by-side VR for phone headsets (Cardboard and its copies): the game drawn once in each
+     *  half of the screen. [vrSize] sizes each picture within its half (30..100 %); [vrDistance]
+     *  moves the two pictures apart (+) or together (-), [vrHeight] down (+) or up (-), each as a
+     *  percentage of the room left around the pictures (-100..100). Applied live via
+     *  NativeApp.setSideBySideVR; the on-screen controls are hidden while it is on. */
+    val vrSideBySide: Boolean = false,
+    val vrSize: Int = 80,
+    val vrDistance: Int = 0,
+    val vrHeight: Int = 0,
     /** Auto Progressive Scan: hold Triangle+Cross on port 1 through the boot sequence, which is
      *  the real-console combo a number of PS2 titles probe to offer 480p progressive output
      *  (Tekken 4, several Criterion games). Purely a synthetic pad hold — no core setting — so it
@@ -740,6 +781,11 @@ data class GraphicsSettings(
      *  off regardless of the flag, and it's a no-op if this build has no librashader. */
     val shaderChainEnabled: Boolean = false,
     val shaderChainPreset: String = "",
+    /** EmuCore/GS/ShaderChainScale: the share of full size the chain runs at, in percent. The
+     *  game's picture is shrunk by it going in, and the chain's picture is scaled up from it to
+     *  the screen. 67 by default, about 0.44 of the pixels, which is what makes a heavy preset
+     *  playable on a phone GPU. The core's own default stays 100 for builds with no control for it. */
+    val shaderChainScale: Int = 67,
     /** EmuCore/GS/LsfgEnabled + /LsfgMultiplier + /LsfgDllPath — LSFG frame generation,
      *  inserted into the Vulkan present path. Off unless the user both enables it AND
      *  supplies their own Lossless.dll: the interpolation shaders are read out of that
@@ -810,9 +856,8 @@ data class GraphicsSettings(
     val precacheTextureReplacements: Boolean = false,
     /** EmuCore/GS/TextureUpscale — GSTextureUpscaleMode: 0 Off / 1 RAISR 2x / 2 RAISR 4x. The
      *  picker index is the enum value. Persisted as an integer by the core, so new modes get
-     *  appended, never renumbered. The core's first key for this was TextureUpscaleMode, whose
-     *  values meant something else; it is neither read nor written, and neither is the stored
-     *  JSON field of that name. */
+     *  appended, never renumbered. An older TextureUpscaleMode key had different values; it and
+     *  the stored JSON field of that name are neither read nor written. */
     val textureUpscale: Int = 0,
     /** EmuCore/GS/DumpReplaceableTextures. */
     val dumpReplaceableTextures: Boolean = false,
@@ -1007,6 +1052,16 @@ data class Settings(
         if (emitSink == null) NativeApp.setFrameSkip(frameLimit.frameSkip.coerceIn(0, 5))
         if (emitSink == null) NativeApp.setPortraitRenderTop(output.portraitRenderTop)
         if (emitSink == null) NativeApp.setLandscapeRenderTop(output.landscapeRenderTop)
+        if (emitSink == null) {
+            NativeApp.setSideBySideVR(output.vrSideBySide, output.vrSize.coerceIn(30, 100),
+                output.vrDistance.coerceIn(-100, 100), output.vrHeight.coerceIn(-100, 100))
+            // The on-screen pad hides while VR is on. TouchControls holds Compose state, so it is only
+            // ever created and touched on the main thread; applyTo can run on any thread.
+            val vr = output.vrSideBySide
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                com.armsx2.ui.touch.TouchControls.noteSideBySideVR(vr)
+            }
+        }
         // Audio (SPU2). Volume/mute are live native setters; the rest are written
         // to the base layer and applied on commit (SPU2 stream reconfigure).
         if (emitSink == null) NativeApp.setAudioVolume(audio.audioVolume.coerceIn(0, 200))
@@ -1053,8 +1108,11 @@ data class Settings(
         put("Achievements", "NotificationScale", "int", emuCore.achievements.notificationScale.coerceIn(50, 250).toString())
         // VMManager::ReloadPINE compares these against the live server and starts, stops or
         // rebinds it, so a commit is enough — no game restart.
-        put("EmuCore", "EnablePINE", "bool", emuCore.pineEnabled.toString())
-        put("EmuCore", "PINESlot", "int", emuCore.pineSlot.toString())
+        // A launch's extras (LaunchExtras) win for that launch; an exported per-game INI keeps the saved values.
+        val launchPine = if (emitSink == null) com.armsx2.LaunchExtras.pine else null
+        val launchPineSlot = if (emitSink == null) com.armsx2.LaunchExtras.pineSlot else null
+        put("EmuCore", "EnablePINE", "bool", (launchPine ?: emuCore.pineEnabled).toString())
+        put("EmuCore", "PINESlot", "int", (launchPineSlot ?: emuCore.pineSlot).toString())
         put("EmuCore", "EnableGameFixes", "bool", emuCore.enableGameFixes.toString())
         put("EmuCore/Gamefixes", "SoftwareRendererFMVHack", "bool", emuCore.gamefixSoftwareRendererFmv.toString())
         put("EmuCore/Gamefixes", "SkipMPEGHack", "bool", emuCore.gamefixSkipMpeg.toString())
@@ -1077,7 +1135,7 @@ data class Settings(
         put("EmuCore/CPU", "VU0.Roundmode", "int", emuCore.vu0RoundMode.coerceIn(0, 3).toString())
         put("EmuCore/CPU", "VU1.Roundmode", "int", emuCore.vu1RoundMode.coerceIn(0, 3).toString())
         // Display + GS renderer + hardware/upscaling-fix keys are all written
-        // together in writeGsToNative() below (shared with applyGsLive()).
+        // together in writeGsToNative() below.
         // DEV9. Networking/HDD are initialized with the VM, so changes
         // made from the in-game overlay are persisted for the next boot.
         put("DEV9/Eth", "EthEnable", "bool", network.dev9EthEnable.toString())
@@ -1104,7 +1162,7 @@ data class Settings(
         put("DEV9/Eth/Hosts", "Count", "int", network.dev9EthHosts.size.toString())
         network.dev9EthHosts.forEachIndexed { i, h ->
             put("DEV9/Eth/Hosts/Host$i", "Url", "string", h.url)
-            put("DEV9/Eth/Hosts/Host$i", "Desc", "string", "ARMSX2")
+            put("DEV9/Eth/Hosts/Host$i", "Desc", "string", h.name)
             put("DEV9/Eth/Hosts/Host$i", "Address", "string", h.ip.ifEmpty { "0.0.0.0" })
             put("DEV9/Eth/Hosts/Host$i", "Enabled", "bool", h.enabled.toString())
         }
@@ -1118,11 +1176,34 @@ data class Settings(
         // the emulated HID keyboard on the next boot. The live attach/detach on a
         // running VM is NativeApp.usbApplyPorts below.
         //
-        // Port 1 is shared with the USB device picker (UsbDevices), so the switch owns it
-        // only while it is on. Off, the port carries what the picker put there. This used
-        // to write "None" instead, at every settings apply and every game launch, which
-        // unplugged a GunCon 2 or Buzz set on Port 1 before the game ever saw it.
-        put("USB1", "Type", "string", if (system.usbKeyboard) "hidkbd" else com.armsx2.input.UsbDevices.storedType(0))
+        // Port 0 is shared with the USB device picker (UsbDevices) and, while it is on,
+        // with the microphone in Audio settings: the keyboard switch owns it first, then
+        // the mic; off both, the port carries what the picker put there. The picker no
+        // longer offers "singstar" — the microphone lives in Audio settings (Microphone).
+        val micType = audio.micType.coerceIn(0, 2)
+        if (system.usbKeyboard) {
+            put("USB1", "Type", "string", "hidkbd")
+        } else if (micType != 0) {
+            // The emulated microphone: subtype 0 = SingStar (dual), 1 = Logitech (single).
+            // Device names are what MicDevices stores; the core opens them through Oboe.
+            put("USB1", "Type", "string", "singstar")
+            put("USB1", "singstar_subtype", "int", if (micType == 2) "0" else "1")
+            // Input gain in decibels: the core boosts what reaches the emulated microphone by this much.
+            put("USB1", "singstar_input_gain", "float", audio.micLevel.coerceIn(0, 24).toString())
+            if (micType == 2) {
+                put("USB1", "singstar_player1_device_name", "string", audio.micDevice1.ifEmpty { "Default" })
+                put("USB1", "singstar_player2_device_name", "string", audio.micDevice2)
+            } else {
+                put("USB1", "singstar_input_device_name", "string", audio.micDevice1.ifEmpty { "Default" })
+            }
+        } else {
+            // Off: leave whatever the picker put on port 0, unless that is the microphone. Before the
+            // Audio settings section existed the picker offered "singstar" and saved it; writing that
+            // back here would attach the microphone with the setting Off, and the next readFromIni
+            // would turn the setting on again.
+            val picked = com.armsx2.input.UsbDevices.storedType(0)
+            put("USB1", "Type", "string", if (picked == "singstar") com.armsx2.input.UsbDevices.NONE else picked)
+        }
         // Recompiler enables. Picked up by VMManager::ApplySettings →
         // SysCpuProviderPack rebind. Toggling these on a running VM swaps
         // the dispatch pointer; existing JIT block caches are flushed by
@@ -1132,6 +1213,7 @@ data class Settings(
         put("EmuCore/CPU/Recompiler", "EnableVU0", "bool", cpu.recVU0.toString())
         put("EmuCore/CPU/Recompiler", "EnableVU1", "bool", cpu.recVU1.toString())
         put("EmuCore/CPU/Recompiler", "EnableFastmem", "bool", cpu.enableFastmem.toString())
+        put("EmuCore/CPU", "ExtraMemory", "bool", cpu.extraMemory.toString())
         // Force the single macOS/PCSX2 ARM64 backend. VMManager also ignores
         // stale UseMac* values, but writing true cleans old persisted settings.
         put("EmuCore/CPU/Recompiler", "UseMacEE", "bool", "true")
@@ -1276,6 +1358,7 @@ data class Settings(
                 recVU0 = boolAt("EmuCore/CPU/Recompiler/EnableVU0") ?: this.cpu.recVU0,
                 recVU1 = boolAt("EmuCore/CPU/Recompiler/EnableVU1") ?: this.cpu.recVU1,
                 enableFastmem = boolAt("EmuCore/CPU/Recompiler/EnableFastmem") ?: this.cpu.enableFastmem,
+                extraMemory = boolAt("EmuCore/CPU/ExtraMemory") ?: this.cpu.extraMemory,
                 // Legacy/forced-on ARM64 backend flags — always "true" in the INI (mirror fromJson).
                 useMacEE = true,
                 useMacIOP = true,
@@ -1302,6 +1385,30 @@ data class Settings(
                 audioOpenSLES = boolAt("SPU2/Output/AndroidOpenSLES") ?: this.audio.audioOpenSLES,
                 audioRecordingCompatible = boolAt("SPU2/Output/AndroidRecordingCompatible") ?: this.audio.audioRecordingCompatible,
                 spu2LightweightMix = boolAt("SPU2/Output/LightweightMode") ?: this.audio.spu2LightweightMix,
+                // ---- Microphone (USB1/singstar) — 0 = Off, 1 = Standard, 2 = SingStar ----
+                // With the microphone off (or Standard, for the second singer) the INI holds no device
+                // or level for it, so keep the saved choice rather than resetting it to the default.
+                micType = strAt("USB1/Type")?.let { t ->
+                    when (t) {
+                        "singstar" -> if ((intAt("USB1/singstar_subtype") ?: 0) == 0) 2 else 1
+                        // The USB keyboard takes port 0 ahead of the microphone; keep the setting so the
+                        // microphone comes back when the keyboard is turned off.
+                        "hidkbd" -> this.audio.micType
+                        else -> 0
+                    }
+                } ?: this.audio.micType,
+                micDevice1 = strAt("USB1/Type")?.let { t ->
+                    if (t != "singstar") this.audio.micDevice1
+                    else if ((intAt("USB1/singstar_subtype") ?: 0) == 0) strAt("USB1/singstar_player1_device_name").orEmpty().ifEmpty { "Default" }
+                    else strAt("USB1/singstar_input_device_name").orEmpty().ifEmpty { "Default" }
+                } ?: this.audio.micDevice1,
+                micDevice2 = strAt("USB1/Type")?.let { t ->
+                    if (t != "singstar" || (intAt("USB1/singstar_subtype") ?: 0) != 0) this.audio.micDevice2
+                    else strAt("USB1/singstar_player2_device_name").orEmpty()
+                } ?: this.audio.micDevice2,
+                micLevel = strAt("USB1/Type")?.let { t ->
+                    if (t != "singstar") this.audio.micLevel else (floatAt("USB1/singstar_input_gain") ?: 0f).toInt().coerceIn(0, 24)
+                } ?: this.audio.micLevel,
             ),
             emuCore = this.emuCore.copy(
                 // ---- EmuCore patches / cheats ----
@@ -1436,6 +1543,7 @@ data class Settings(
                 upscaleFloat = floatAt("EmuCore/GS/upscale_multiplier") ?: this.output.upscaleFloat,
                 // ---- EmuCore/GS (writeGsToNative). Aspect/FMV/gpuProfile stored as names. ----
                 customAspectRatio = floatAt("EmuCore/GS/CustomAspectRatio") ?: this.output.customAspectRatio,
+                stretchY = floatAt("EmuCore/GS/StretchY")?.let { Math.round(it).coerceIn(10, 300) } ?: this.output.stretchY,
                 aspectRatio = when (strAt("EmuCore/GS/AspectRatio")) {
                 "Stretch" -> 0
                 "Auto 4:3/3:2" -> 1
@@ -1490,12 +1598,14 @@ data class Settings(
                 dev9AutoGateway = boolAt("DEV9/Eth/AutoGateway") ?: this.network.dev9AutoGateway,
                 dev9ModeDns1 = strAt("DEV9/Eth/ModeDNS1") ?: this.network.dev9ModeDns1,
                 dev9ModeDns2 = strAt("DEV9/Eth/ModeDNS2") ?: this.network.dev9ModeDns2,
-                // Internal-DNS host overrides — Count gates Host{i} sections (Desc is ignored).
+                // Internal-DNS host overrides — Count gates Host{i} sections. "ARMSX2" is the
+                // Desc every entry was written with before entries had names, so it reads as none.
                 dev9EthHosts = run {
                 val count = intAt("DEV9/Eth/Hosts/Count") ?: return@run this.network.dev9EthHosts
                 (0 until count).mapNotNull { idx ->
                     val url = ini["DEV9/Eth/Hosts/Host$idx/Url"] ?: return@mapNotNull null
                     Dev9HostMapping(
+                        name = ini["DEV9/Eth/Hosts/Host$idx/Desc"].orEmpty().takeIf { it != "ARMSX2" }.orEmpty(),
                         url = url,
                         ip = (ini["DEV9/Eth/Hosts/Host$idx/Address"] ?: "0.0.0.0").ifEmpty { "0.0.0.0" },
                         enabled = boolAt("DEV9/Eth/Hosts/Host$idx/Enabled") ?: true,
@@ -1530,6 +1640,7 @@ data class Settings(
                 fxaa = boolAt("EmuCore/GS/fxaa") ?: this.graphics.fxaa,
                 shaderChainEnabled = boolAt("EmuCore/GS/ShaderChainEnabled") ?: this.graphics.shaderChainEnabled,
                 shaderChainPreset = strAt("EmuCore/GS/ShaderChainPreset") ?: this.graphics.shaderChainPreset,
+                shaderChainScale = intAt("EmuCore/GS/ShaderChainScale") ?: this.graphics.shaderChainScale,
                 lsfgEnabled = boolAt("EmuCore/GS/LsfgEnabled") ?: this.graphics.lsfgEnabled,
                 lsfgMultiplier = intAt("EmuCore/GS/LsfgMultiplier") ?: this.graphics.lsfgMultiplier,
                 lsfgDllPath = strAt("EmuCore/GS/LsfgDllPath") ?: this.graphics.lsfgDllPath,
@@ -1661,8 +1772,7 @@ data class Settings(
 
     /** Writes every EmuCore/GS key (display + renderer + hardware/upscaling
      *  fixes) into the native BASE settings layer. Pure persistence — no live
-     *  pokes, no commit. Shared by [applyTo] (cold start / restart) and
-     *  [applyGsLive] (running VM). Keep the key list in sync with
+     *  pokes, no commit. Called by [applyTo]. Keep the key list in sync with
      *  Pcsx2Config::GSOptions::LoadSave. */
     private fun writeGsToNative() {
         val aspectRatioName = when (output.aspectRatio.coerceIn(0, 8)) {
@@ -1690,6 +1800,7 @@ data class Settings(
         }
         put("EmuCore/GS", "FMVAspectRatioSwitch", "string", fmvAspectRatioName)
         put("EmuCore/GS", "CustomAspectRatio", "float", output.customAspectRatio.coerceIn(0.5f, 5.0f).toString())
+        put("EmuCore/GS", "StretchY", "float", output.stretchY.coerceIn(10, 300).toString())
         put("EmuCore/GS", "deinterlace_mode", "int", output.deinterlaceMode.coerceIn(0, 9).toString())
         put("EmuCore/GS", "FramerateNTSC", "float", output.framerateNtsc.toString())
         put("EmuCore/GS", "FrameratePAL", "float", output.frameratePal.toString())
@@ -1711,6 +1822,7 @@ data class Settings(
         put("EmuCore/GS", "fxaa", "bool", graphics.fxaa.toString())
         put("EmuCore/GS", "ShaderChainEnabled", "bool", graphics.shaderChainEnabled.toString())
         put("EmuCore/GS", "ShaderChainPreset", "string", graphics.shaderChainPreset)
+        put("EmuCore/GS", "ShaderChainScale", "int", graphics.shaderChainScale.coerceIn(25, 100).toString())
         put("EmuCore/GS", "LsfgEnabled", "bool", graphics.lsfgEnabled.toString())
         put("EmuCore/GS", "LsfgMultiplier", "int", graphics.lsfgMultiplier.toString())
         put("EmuCore/GS", "LsfgDllPath", "string", graphics.lsfgDllPath)
@@ -1878,97 +1990,6 @@ data class Settings(
             hwFixes.disableRenderFixes || hwFixes.preloadFrameData || hwFixes.estimateTextureRegion || hwFixes.drawBuffering ||
             hwFixes.skipDrawStart != 0 || hwFixes.skipDrawEnd != 0
 
-    /** Live GS-only apply for a running VM: persist all EmuCore/GS keys, then
-     *  reconfigure the GS thread without the heavy CPU/JIT rebuild commitSettings()
-     *  does. Lets renderer / hardware-fix / upscaling-fix changes apply instantly
-     *  mid-game. */
-    fun applyGsLive(): Boolean {
-        writeGsToNative()
-        return NativeApp.applyGSSettingsLive()
-    }
-
-    /** True when any field a live GS reconfigure ([applyGsLive]) can pick up
-     *  differs from [other]. Lets the in-game delta path skip the GS thread
-     *  park when only non-GS settings (audio, frame limit, …) changed.
-     *  Excludes display aspect (its own live setter) and gpuProfile (device-init
-     *  only — needs a renderer restart). */
-    // NOTE: FramerateNTSC/PAL are intentionally NOT here — the generic GS live
-    // reconfigure (applyGSSettingsLive) doesn't recompute the vsync target. They
-    // get their OWN live path instead: applySafeLiveDelta routes a framerate change
-    // to LiveGsApplyQueue.applyFramerate → NativeApp.applyFramerateLive, which parks
-    // the VM and recomputes vsync. Keeping them out of here avoids a redundant
-    // (and park-free, thus ineffective) GS reconfigure for a framerate-only edit.
-    fun gsDiffersFrom(other: Settings): Boolean =
-        output.deinterlaceMode != other.output.deinterlaceMode ||
-            graphics.textureFiltering != other.graphics.textureFiltering ||
-            graphics.displayBilinear != other.graphics.displayBilinear ||
-            graphics.texturePreloading != other.graphics.texturePreloading ||
-            graphics.hardwareDownloadMode != other.graphics.hardwareDownloadMode ||
-            graphics.tvShader != other.graphics.tvShader ||
-            graphics.shadeBoost != other.graphics.shadeBoost ||
-            graphics.shadeBoostBrightness != other.graphics.shadeBoostBrightness ||
-            graphics.shadeBoostContrast != other.graphics.shadeBoostContrast ||
-            graphics.shadeBoostSaturation != other.graphics.shadeBoostSaturation ||
-            graphics.shadeBoostGamma != other.graphics.shadeBoostGamma ||
-            graphics.fxaa != other.graphics.fxaa ||
-            graphics.lsfgEnabled != other.graphics.lsfgEnabled ||
-            graphics.lsfgMultiplier != other.graphics.lsfgMultiplier ||
-            graphics.lsfgDllPath != other.graphics.lsfgDllPath ||
-            graphics.lsfgPerformance != other.graphics.lsfgPerformance ||
-            graphics.lsfgFp16 != other.graphics.lsfgFp16 ||
-            graphics.lsfgFlowScale != other.graphics.lsfgFlowScale ||
-            graphics.lsfgTargetRate != other.graphics.lsfgTargetRate ||
-            osd.osdPosition != other.osd.osdPosition ||
-            graphics.casMode != other.graphics.casMode ||
-            graphics.casSharpness != other.graphics.casSharpness ||
-            graphics.upscaler != other.graphics.upscaler ||
-            graphics.fsrSharpness != other.graphics.fsrSharpness ||
-            graphics.sgsrSharpness != other.graphics.sgsrSharpness ||
-            graphics.accurateBlendingUnit != other.graphics.accurateBlendingUnit ||
-            graphics.hwMipmap != other.graphics.hwMipmap ||
-            hwFixes.triFilter != other.hwFixes.triFilter ||
-            hwFixes.maxAnisotropy != other.hwFixes.maxAnisotropy ||
-            hwFixes.manualUserHacks != other.hwFixes.manualUserHacks ||
-            hwFixes.autoFlush != other.hwFixes.autoFlush ||
-            hwFixes.halfPixelOffset != other.hwFixes.halfPixelOffset ||
-            hwFixes.limit24BitDepth != other.hwFixes.limit24BitDepth ||
-            hwFixes.textureInsideRt != other.hwFixes.textureInsideRt ||
-            hwFixes.nativeScaling != other.hwFixes.nativeScaling ||
-            hwFixes.roundSprite != other.hwFixes.roundSprite ||
-            hwFixes.bilinearUpscale != other.hwFixes.bilinearUpscale ||
-            hwFixes.gpuTargetClut != other.hwFixes.gpuTargetClut ||
-            hwFixes.cpuSpriteRenderBw != other.hwFixes.cpuSpriteRenderBw ||
-            hwFixes.cpuSpriteRenderLevel != other.hwFixes.cpuSpriteRenderLevel ||
-            hwFixes.cpuClutRender != other.hwFixes.cpuClutRender ||
-            hwFixes.alignSprite != other.hwFixes.alignSprite ||
-            hwFixes.mergeSprite != other.hwFixes.mergeSprite ||
-            hwFixes.forceEvenSpritePosition != other.hwFixes.forceEvenSpritePosition ||
-            hwFixes.unscaledPaletteDraw != other.hwFixes.unscaledPaletteDraw ||
-            hwFixes.textureOffsetX != other.hwFixes.textureOffsetX ||
-            hwFixes.textureOffsetY != other.hwFixes.textureOffsetY ||
-            hwFixes.gpuPaletteConversion != other.hwFixes.gpuPaletteConversion ||
-            hwFixes.cpuFramebufferConversion != other.hwFixes.cpuFramebufferConversion ||
-            hwFixes.readTargetsWhenClosing != other.hwFixes.readTargetsWhenClosing ||
-            hwFixes.disableDepthEmulation != other.hwFixes.disableDepthEmulation ||
-            hwFixes.disablePartialInvalidation != other.hwFixes.disablePartialInvalidation ||
-            hwFixes.disableSafeFeatures != other.hwFixes.disableSafeFeatures ||
-            hwFixes.disableRenderFixes != other.hwFixes.disableRenderFixes ||
-            hwFixes.preloadFrameData != other.hwFixes.preloadFrameData ||
-            hwFixes.estimateTextureRegion != other.hwFixes.estimateTextureRegion ||
-            display.hwAccurateAlphaTest != other.display.hwAccurateAlphaTest ||
-            hwFixes.drawBuffering != other.hwFixes.drawBuffering ||
-            // Texture-replacement toggles: without these here the in-game "Load Texture
-            // Packs" switch only wrote the base layer (setSetting) and never fired the
-            // live GS reconfigure, so a just-imported pack didn't appear until the next
-            // game boot. Including them routes through applyGSSettingsLive → GSUpdateConfig
-            // → GSTextureReplacements reload/purge, so the pack loads immediately.
-            graphics.loadTextureReplacements != other.graphics.loadTextureReplacements ||
-            graphics.loadTextureReplacementsAsync != other.graphics.loadTextureReplacementsAsync ||
-            graphics.precacheTextureReplacements != other.graphics.precacheTextureReplacements ||
-            graphics.textureUpscale != other.graphics.textureUpscale ||
-            graphics.dumpReplaceableTextures != other.graphics.dumpReplaceableTextures ||
-            graphics.osdShowTextureReplacements != other.graphics.osdShowTextureReplacements
-
     fun toJson(): JSONObject = JSONObject().apply {
         put("eeCycleRate", cpu.eeCycleRate)
         put("dynamicEeCycleRate", cpu.dynamicEeCycleRate)
@@ -2003,12 +2024,20 @@ data class Settings(
         put("audioOpenSLES", audio.audioOpenSLES)
         put("audioRecordingCompatible", audio.audioRecordingCompatible)
         put("spu2LightweightMix", audio.spu2LightweightMix)
+        put("micType", audio.micType)
+        put("micDevice1", audio.micDevice1)
+        put("micLevel", audio.micLevel)
+        put("micDevice2", audio.micDevice2)
         put("renderer", output.renderer)
         put("upscaleFloat", output.upscaleFloat.toDouble())
         put("customDriverId", output.customDriverId)
         put("orientation", output.orientation)
         put("portraitRenderTop", output.portraitRenderTop)
         put("landscapeRenderTop", output.landscapeRenderTop)
+        put("vrSideBySide", output.vrSideBySide)
+        put("vrSize", output.vrSize)
+        put("vrDistance", output.vrDistance)
+        put("vrHeight", output.vrHeight)
         put("autoProgressiveScan", output.autoProgressiveScan)
         put("affinityMode", output.affinityMode)
         put("framerateNtsc", output.framerateNtsc.toDouble())
@@ -2098,6 +2127,7 @@ data class Settings(
         put("aspectRatio", output.aspectRatio)
         put("fmvAspectRatio", output.fmvAspectRatio)
         put("customAspectRatio", output.customAspectRatio.toDouble())
+        put("stretchY", output.stretchY)
         put("deinterlaceMode", output.deinterlaceMode)
         put("dev9EthEnable", network.dev9EthEnable)
         put("dev9EthApi", network.dev9EthApi)
@@ -2122,6 +2152,7 @@ data class Settings(
         put("dev9EthHosts", JSONArray().apply {
             network.dev9EthHosts.forEach { h ->
                 put(JSONObject().apply {
+                    put("name", h.name)
                     put("url", h.url)
                     put("ip", h.ip)
                     put("enabled", h.enabled)
@@ -2141,6 +2172,7 @@ data class Settings(
         put("recVU0", cpu.recVU0)
         put("recVU1", cpu.recVU1)
         put("enableFastmem", cpu.enableFastmem)
+        put("extraMemory", cpu.extraMemory)
         put("vu1InlineFmacStall", cpu.vu1InlineFmacStall)
         put("vu1CrossBlockPState", cpu.vu1CrossBlockPState)
         put("vu1InlineDrainTestPipes", cpu.vu1InlineDrainTestPipes)
@@ -2160,6 +2192,7 @@ data class Settings(
         put("fxaa", graphics.fxaa)
         put("shaderChainEnabled", graphics.shaderChainEnabled)
         put("shaderChainPreset", graphics.shaderChainPreset)
+        put("shaderChainScale", graphics.shaderChainScale)
         put("shaderChainParams", shaderChainParamsToJson(graphics.shaderChainParams))
         // These five were missing from the JSON round-trip entirely, which IS the persistence
         // format — so every LSFG choice, the imported DLL path included, was thrown away the
@@ -2329,6 +2362,7 @@ data class Settings(
                     recVU0 = json.optBoolean("recVU0", def.cpu.recVU0),
                     recVU1 = json.optBoolean("recVU1", def.cpu.recVU1),
                     enableFastmem = json.optBoolean("enableFastmem", def.cpu.enableFastmem),
+                    extraMemory = json.optBoolean("extraMemory", def.cpu.extraMemory),
                     useMacEE = true,
                     useMacIOP = true,
                     useMacVU0 = true,
@@ -2356,6 +2390,10 @@ data class Settings(
                     audioOpenSLES = json.optBoolean("audioOpenSLES", def.audio.audioOpenSLES),
                     audioRecordingCompatible = json.optBoolean("audioRecordingCompatible", def.audio.audioRecordingCompatible),
                     spu2LightweightMix = json.optBoolean("spu2LightweightMix", def.audio.spu2LightweightMix),
+                    micType = json.optInt("micType", def.audio.micType),
+                    micDevice1 = json.optString("micDevice1", def.audio.micDevice1),
+                    micLevel = json.optInt("micLevel", def.audio.micLevel),
+                    micDevice2 = json.optString("micDevice2", def.audio.micDevice2),
                 ),
                 emuCore = EmuCoreSettings(
                     enablePatches = json.optBoolean("enablePatches", def.emuCore.enablePatches),
@@ -2484,6 +2522,10 @@ data class Settings(
                     orientation = json.optInt("orientation", def.output.orientation),
                     portraitRenderTop = json.optBoolean("portraitRenderTop", def.output.portraitRenderTop),
                     landscapeRenderTop = json.optBoolean("landscapeRenderTop", def.output.landscapeRenderTop),
+                    vrSideBySide = json.optBoolean("vrSideBySide", def.output.vrSideBySide),
+                    vrSize = json.optInt("vrSize", def.output.vrSize).coerceIn(30, 100),
+                    vrDistance = json.optInt("vrDistance", def.output.vrDistance).coerceIn(-100, 100),
+                    vrHeight = json.optInt("vrHeight", def.output.vrHeight).coerceIn(-100, 100),
                     autoProgressiveScan = json.optBoolean("autoProgressiveScan", def.output.autoProgressiveScan),
                     affinityMode = json.optInt("affinityMode", def.output.affinityMode),
                     framerateNtsc = json.optDouble("framerateNtsc", def.output.framerateNtsc.toDouble()).toFloat(),
@@ -2497,6 +2539,7 @@ data class Settings(
                     aspectRatio = json.optInt("aspectRatio", def.output.aspectRatio),
                     fmvAspectRatio = json.optInt("fmvAspectRatio", def.output.fmvAspectRatio),
                     customAspectRatio = json.optDouble("customAspectRatio", def.output.customAspectRatio.toDouble()).toFloat(),
+                    stretchY = json.optInt("stretchY", def.output.stretchY),
                     deinterlaceMode = json.optInt("deinterlaceMode", def.output.deinterlaceMode),
                 ),
                 network = NetworkSettings(
@@ -2524,6 +2567,7 @@ data class Settings(
                     (0 until arr.length()).mapNotNull { idx ->
                         arr.optJSONObject(idx)?.let { o ->
                             Dev9HostMapping(
+                                name = o.optString("name", ""),
                                 url = o.optString("url", ""),
                                 ip = o.optString("ip", "0.0.0.0").ifEmpty { "0.0.0.0" },
                                 enabled = o.optBoolean("enabled", true),
@@ -2558,6 +2602,7 @@ data class Settings(
                     fxaa = json.optBoolean("fxaa", def.graphics.fxaa),
                     shaderChainEnabled = json.optBoolean("shaderChainEnabled", def.graphics.shaderChainEnabled),
                     shaderChainPreset = json.optString("shaderChainPreset", def.graphics.shaderChainPreset),
+                    shaderChainScale = json.optInt("shaderChainScale", def.graphics.shaderChainScale),
                     shaderChainParams = json.optJSONObject("shaderChainParams")
                     ?.let { shaderChainParamsFromJson(it) } ?: def.graphics.shaderChainParams,
                     lsfgEnabled = json.optBoolean("lsfgEnabled", def.graphics.lsfgEnabled),
@@ -2645,12 +2690,20 @@ data class Settings(
             if (current.audio.audioOpenSLES != base.audio.audioOpenSLES) j.put("audioOpenSLES", current.audio.audioOpenSLES)
             if (current.audio.audioRecordingCompatible != base.audio.audioRecordingCompatible) j.put("audioRecordingCompatible", current.audio.audioRecordingCompatible)
             if (current.audio.spu2LightweightMix != base.audio.spu2LightweightMix) j.put("spu2LightweightMix", current.audio.spu2LightweightMix)
+            if (current.audio.micType != base.audio.micType) j.put("micType", current.audio.micType)
+            if (current.audio.micDevice1 != base.audio.micDevice1) j.put("micDevice1", current.audio.micDevice1)
+            if (current.audio.micLevel != base.audio.micLevel) j.put("micLevel", current.audio.micLevel)
+            if (current.audio.micDevice2 != base.audio.micDevice2) j.put("micDevice2", current.audio.micDevice2)
             if (current.output.renderer != base.output.renderer) j.put("renderer", current.output.renderer)
             if (current.output.upscaleFloat != base.output.upscaleFloat) j.put("upscaleFloat", current.output.upscaleFloat.toDouble())
             if (current.output.customDriverId != base.output.customDriverId) j.put("customDriverId", current.output.customDriverId)
             if (current.output.orientation != base.output.orientation) j.put("orientation", current.output.orientation)
             if (current.output.portraitRenderTop != base.output.portraitRenderTop) j.put("portraitRenderTop", current.output.portraitRenderTop)
             if (current.output.landscapeRenderTop != base.output.landscapeRenderTop) j.put("landscapeRenderTop", current.output.landscapeRenderTop)
+            if (current.output.vrSideBySide != base.output.vrSideBySide) j.put("vrSideBySide", current.output.vrSideBySide)
+            if (current.output.vrSize != base.output.vrSize) j.put("vrSize", current.output.vrSize)
+            if (current.output.vrDistance != base.output.vrDistance) j.put("vrDistance", current.output.vrDistance)
+            if (current.output.vrHeight != base.output.vrHeight) j.put("vrHeight", current.output.vrHeight)
             if (current.output.autoProgressiveScan != base.output.autoProgressiveScan) j.put("autoProgressiveScan", current.output.autoProgressiveScan)
             if (current.output.affinityMode != base.output.affinityMode) j.put("affinityMode", current.output.affinityMode)
             if (current.output.framerateNtsc != base.output.framerateNtsc) j.put("framerateNtsc", current.output.framerateNtsc.toDouble())
@@ -2738,6 +2791,7 @@ data class Settings(
             if (current.output.aspectRatio         != base.output.aspectRatio)         j.put("aspectRatio", current.output.aspectRatio)
             if (current.output.fmvAspectRatio      != base.output.fmvAspectRatio)      j.put("fmvAspectRatio", current.output.fmvAspectRatio)
             if (current.output.customAspectRatio   != base.output.customAspectRatio)   j.put("customAspectRatio", current.output.customAspectRatio.toDouble())
+            if (current.output.stretchY            != base.output.stretchY)            j.put("stretchY", current.output.stretchY)
             if (current.output.deinterlaceMode     != base.output.deinterlaceMode)     j.put("deinterlaceMode", current.output.deinterlaceMode)
             if (current.network.dev9EthEnable       != base.network.dev9EthEnable)       j.put("dev9EthEnable", current.network.dev9EthEnable)
             if (current.network.dev9EthApi          != base.network.dev9EthApi)          j.put("dev9EthApi", current.network.dev9EthApi)
@@ -2763,6 +2817,7 @@ data class Settings(
                 j.put("dev9EthHosts", JSONArray().apply {
                     current.network.dev9EthHosts.forEach { host ->
                         put(JSONObject().apply {
+                            put("name", host.name)
                             put("url", host.url)
                             put("ip", host.ip)
                             put("enabled", host.enabled)
@@ -2783,6 +2838,7 @@ data class Settings(
             if (current.cpu.recVU0              != base.cpu.recVU0)              j.put("recVU0", current.cpu.recVU0)
             if (current.cpu.recVU1              != base.cpu.recVU1)              j.put("recVU1", current.cpu.recVU1)
             if (current.cpu.enableFastmem       != base.cpu.enableFastmem)       j.put("enableFastmem", current.cpu.enableFastmem)
+            if (current.cpu.extraMemory         != base.cpu.extraMemory)         j.put("extraMemory", current.cpu.extraMemory)
             if (current.cpu.vu1InlineFmacStall  != base.cpu.vu1InlineFmacStall)  j.put("vu1InlineFmacStall", current.cpu.vu1InlineFmacStall)
             if (current.cpu.vu1CrossBlockPState != base.cpu.vu1CrossBlockPState) j.put("vu1CrossBlockPState", current.cpu.vu1CrossBlockPState)
             if (current.cpu.vu1InlineDrainTestPipes != base.cpu.vu1InlineDrainTestPipes) j.put("vu1InlineDrainTestPipes", current.cpu.vu1InlineDrainTestPipes)
@@ -2802,6 +2858,7 @@ data class Settings(
             if (current.graphics.fxaa                != base.graphics.fxaa)                j.put("fxaa", current.graphics.fxaa)
             if (current.graphics.shaderChainEnabled  != base.graphics.shaderChainEnabled)  j.put("shaderChainEnabled", current.graphics.shaderChainEnabled)
             if (current.graphics.shaderChainPreset   != base.graphics.shaderChainPreset)   j.put("shaderChainPreset", current.graphics.shaderChainPreset)
+            if (current.graphics.shaderChainScale    != base.graphics.shaderChainScale)    j.put("shaderChainScale", current.graphics.shaderChainScale)
             if (current.graphics.shaderChainParams   != base.graphics.shaderChainParams)   j.put("shaderChainParams", shaderChainParamsToJson(current.graphics.shaderChainParams))
             if (current.graphics.lsfgEnabled         != base.graphics.lsfgEnabled)         j.put("lsfgEnabled", current.graphics.lsfgEnabled)
             if (current.graphics.lsfgMultiplier      != base.graphics.lsfgMultiplier)      j.put("lsfgMultiplier", current.graphics.lsfgMultiplier)
@@ -2898,6 +2955,7 @@ data class Settings(
                 recVU0 = if (overrides.has("recVU0")) overrides.getBoolean("recVU0") else base.cpu.recVU0,
                 recVU1 = if (overrides.has("recVU1")) overrides.getBoolean("recVU1") else base.cpu.recVU1,
                 enableFastmem = if (overrides.has("enableFastmem")) overrides.getBoolean("enableFastmem") else base.cpu.enableFastmem,
+                extraMemory = if (overrides.has("extraMemory")) overrides.getBoolean("extraMemory") else base.cpu.extraMemory,
                 useMacEE = true,
                 useMacIOP = true,
                 useMacVU0 = true,
@@ -2925,6 +2983,10 @@ data class Settings(
                 audioOpenSLES = if (overrides.has("audioOpenSLES")) overrides.getBoolean("audioOpenSLES") else base.audio.audioOpenSLES,
                 audioRecordingCompatible = if (overrides.has("audioRecordingCompatible")) overrides.getBoolean("audioRecordingCompatible") else base.audio.audioRecordingCompatible,
                 spu2LightweightMix = if (overrides.has("spu2LightweightMix")) overrides.getBoolean("spu2LightweightMix") else base.audio.spu2LightweightMix,
+                micType = if (overrides.has("micType")) overrides.getInt("micType") else base.audio.micType,
+                micDevice1 = if (overrides.has("micDevice1")) overrides.getString("micDevice1") else base.audio.micDevice1,
+                micLevel = if (overrides.has("micLevel")) overrides.getInt("micLevel") else base.audio.micLevel,
+                micDevice2 = if (overrides.has("micDevice2")) overrides.getString("micDevice2") else base.audio.micDevice2,
             ),
             emuCore = EmuCoreSettings(
                 enablePatches = if (overrides.has("enablePatches")) overrides.getBoolean("enablePatches") else base.emuCore.enablePatches,
@@ -3059,6 +3121,10 @@ data class Settings(
                 orientation = if (overrides.has("orientation")) overrides.getInt("orientation") else base.output.orientation,
                 portraitRenderTop = if (overrides.has("portraitRenderTop")) overrides.getBoolean("portraitRenderTop") else base.output.portraitRenderTop,
                 landscapeRenderTop = if (overrides.has("landscapeRenderTop")) overrides.getBoolean("landscapeRenderTop") else base.output.landscapeRenderTop,
+                vrSideBySide = if (overrides.has("vrSideBySide")) overrides.getBoolean("vrSideBySide") else base.output.vrSideBySide,
+                vrSize = if (overrides.has("vrSize")) overrides.getInt("vrSize").coerceIn(30, 100) else base.output.vrSize,
+                vrDistance = if (overrides.has("vrDistance")) overrides.getInt("vrDistance").coerceIn(-100, 100) else base.output.vrDistance,
+                vrHeight = if (overrides.has("vrHeight")) overrides.getInt("vrHeight").coerceIn(-100, 100) else base.output.vrHeight,
                 autoProgressiveScan = if (overrides.has("autoProgressiveScan")) overrides.getBoolean("autoProgressiveScan") else base.output.autoProgressiveScan,
                 affinityMode = if (overrides.has("affinityMode")) overrides.getInt("affinityMode") else base.output.affinityMode,
                 framerateNtsc = if (overrides.has("framerateNtsc")) overrides.getDouble("framerateNtsc").toFloat() else base.output.framerateNtsc,
@@ -3072,6 +3138,7 @@ data class Settings(
                 aspectRatio = if (overrides.has("aspectRatio")) overrides.getInt("aspectRatio") else base.output.aspectRatio,
                 fmvAspectRatio = if (overrides.has("fmvAspectRatio")) overrides.getInt("fmvAspectRatio") else base.output.fmvAspectRatio,
                 customAspectRatio = if (overrides.has("customAspectRatio")) overrides.getDouble("customAspectRatio").toFloat() else base.output.customAspectRatio,
+                stretchY = if (overrides.has("stretchY")) overrides.getInt("stretchY") else base.output.stretchY,
                 deinterlaceMode = if (overrides.has("deinterlaceMode")) overrides.getInt("deinterlaceMode") else base.output.deinterlaceMode,
             ),
             network = NetworkSettings(
@@ -3102,6 +3169,7 @@ data class Settings(
                             array.optJSONObject(index)?.let { host ->
                                 add(
                                     Dev9HostMapping(
+                                        name = host.optString("name"),
                                         url = host.optString("url"),
                                         ip = host.optString("ip", "0.0.0.0"),
                                         enabled = host.optBoolean("enabled", true),
@@ -3139,6 +3207,7 @@ data class Settings(
                 fxaa = if (overrides.has("fxaa")) overrides.getBoolean("fxaa") else base.graphics.fxaa,
                 shaderChainEnabled = if (overrides.has("shaderChainEnabled")) overrides.getBoolean("shaderChainEnabled") else base.graphics.shaderChainEnabled,
                 shaderChainPreset = if (overrides.has("shaderChainPreset")) overrides.getString("shaderChainPreset") else base.graphics.shaderChainPreset,
+                shaderChainScale = if (overrides.has("shaderChainScale")) overrides.getInt("shaderChainScale") else base.graphics.shaderChainScale,
             // Replaces the global map wholesale rather than merging per parameter: a
             // per-game tweak means "this game's chain looks like THIS", and merging would
             // let a later global edit leak into a game the user had already dialled in.

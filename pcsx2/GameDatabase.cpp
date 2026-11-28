@@ -716,9 +716,8 @@ void GameDatabaseSchema::GameEntry::applyGameFixes(
 		// are effectively booleans like the gamefixes
 		config.Speedhacks.Set(it.first, it.second);
 
-		// The database has just staked a compatibility claim on this game's EE timing.
-		// Record it: the resolved selector cannot say so afterwards, and the dynamic
-		// governor is only allowed to move a rate nobody claimed.
+		// Record that the database set the EE cycle rate: the resolved selector cannot say so
+		// afterwards, and the dynamic governor only moves a rate nobody claimed.
 		if (it.first == SpeedHack::EECycleRate)
 			config.GameDBSetEECycleRate = true;
 
@@ -1228,7 +1227,6 @@ void GameDatabaseSchema::GameEntry::applyGSHardwareFixes(
 
 			case GSHWFixId::RecommendedAccurateAlphaTest:
 			{
-				// Quiet also while auto-tune applies a trial: a toast per apply stacks up (see AutoTune::IsApplyingSettings).
 				if (quiet || AutoTune::IsApplyingSettings())
 					break;
 
@@ -1253,7 +1251,6 @@ void GameDatabaseSchema::GameEntry::applyGSHardwareFixes(
 
 			case GSHWFixId::RecommendedHWAA1:
 			{
-				// Quiet also while auto-tune applies a trial: a toast per apply stacks up (see AutoTune::IsApplyingSettings).
 				if (quiet || AutoTune::IsApplyingSettings())
 					break;
 
@@ -1371,15 +1368,15 @@ std::vector<GameDatabaseSchema::GameEntry::ClaimableSetting> GameDatabaseSchema:
 
 void GameDatabase::loadFile(const std::string& path, const std::string& name, bool is_override)
 {
-	std::optional<std::string> buffer = FileSystem::ReadFileToString(path.c_str());
+	std::optional<std::string> buffer;
 #ifdef ARMSX2_EMBEDDED_RESOURCES
-	// Same deal as the shaders: a core is handed a system directory and there is
-	// no telling what is in it. Without the database every game runs without its
-	// fixes and patches, which is not a failure anyone would connect back to a
-	// missing file, so carry a copy.
-	if (!buffer.has_value() && !is_override)
-		buffer = EmbeddedResources::Read(name.c_str());
+	// As with the shaders, the built-in copy wins over the resources directory.
+	// Without the database every game runs without its fixes and patches, which
+	// is not a failure anyone would connect back to a missing or stale file.
+	buffer = EmbeddedResources::Read(name.c_str());
 #endif
+	if (!buffer.has_value())
+		buffer = FileSystem::ReadFileToString(path.c_str());
 	if (!buffer.has_value())
 	{
 		// Override file is optional — silent skip when not shipped.

@@ -236,7 +236,7 @@ namespace vuaot
 						jumpVal[id] = s[l.is];
 					if (o.lOp.isNOP)
 						continue;
-					const u32 link = ((p.pc + 16) & MemMask()) / 8;
+					const u32 link = (p.pc + 16) / 8; // not wrapped at the top of micro memory
 					switch (l.op)
 					{
 						case LOp::IADDI:
@@ -372,7 +372,6 @@ namespace vuaot
 			for (int i = 0; i < N; i++)
 				s2[i] = succ[i];
 			s2[V] = roots;
-			// iterative DFS: postorder + retreating edges
 			std::vector<int> state(N + 1, 0), post, order(N + 1, -1);
 			std::vector<std::pair<int, int>> retreat;
 			std::vector<std::pair<int, size_t>> st;
