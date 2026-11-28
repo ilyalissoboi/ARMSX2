@@ -12,6 +12,20 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import com.armsx2.ui.settings.swipeBetweenTabs
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +45,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -87,6 +102,8 @@ import kotlin.math.roundToInt
 
 /** The Friends panel's nav layer: only its controls answer the pad while it is open. */
 private const val FRIENDS_NAV_LAYER = "menu.friends"
+private const val PEEK_NAV_LAYER = "menu.peek"
+private const val DISCS_NAV_LAYER = "menu.discs"
 
 @Composable
 fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
@@ -95,6 +112,53 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
     var shown by remember { mutableStateOf(false) }
     var dismissing by remember { mutableStateOf(false) }
     var friendsOpen by remember { mutableStateOf(false) }
+    // The menu set aside, the game still paused: to read what is on screen behind the panel.
+    // The rail stays (wide layout) and a Show menu pill brings the panel back, as do tapping the
+    // game, a rail tab, B, or A on the pill.
+    var peeking by remember { mutableStateOf(false) }
+    var selectedBeforePeek by remember { mutableStateOf<String?>(null) }
+    val peek: () -> Unit = {
+        selectedBeforePeek = com.armsx2.ui.settings.SettingsControllerNav.currentSelectedId()
+        peeking = true
+    }
+    val unpeek: () -> Unit = {
+        if (peeking) {
+            peeking = false
+            selectedBeforePeek?.let { com.armsx2.ui.settings.SettingsControllerNav.focusWhenRegistered(null, it) }
+        }
+    }
+    DisposableEffect(peeking) {
+        if (!peeking) return@DisposableEffect onDispose {}
+        EmulationMenuInputController.overlayDismiss = unpeek
+        com.armsx2.ui.settings.SettingsControllerNav.pushLayer(PEEK_NAV_LAYER)
+        onDispose {
+            EmulationMenuInputController.overlayDismiss = null
+            com.armsx2.ui.settings.SettingsControllerNav.popLayer(PEEK_NAV_LAYER)
+        }
+    }
+    val discChoices by DiscSwap.choices
+    val choosingDisc = discChoices != null
+    DisposableEffect(choosingDisc) {
+        if (!choosingDisc) return@DisposableEffect onDispose {}
+        EmulationMenuInputController.overlayDismiss = DiscSwap::close
+        com.armsx2.ui.settings.SettingsControllerNav.pushLayer(DISCS_NAV_LAYER)
+        onDispose {
+            EmulationMenuInputController.overlayDismiss = null
+            com.armsx2.ui.settings.SettingsControllerNav.popLayer(DISCS_NAV_LAYER)
+        }
+    }
+    LaunchedEffect(choosingDisc) {
+        if (choosingDisc) {
+            delay(260)
+            if (DiscSwap.choices.value != null) com.armsx2.ui.settings.SettingsControllerNav.selectFirstInLayer()
+        }
+    }
+    LaunchedEffect(peeking) {
+        if (peeking) {
+            delay(220)
+            if (peeking) com.armsx2.ui.settings.SettingsControllerNav.selectFirstInLayer()
+        }
+    }
     // A friend waiting to be let in is answered in the hosting panel, which sits with Friends: the
     // menu opens there, whether it was opened for the question or was already open.
     val hostStatus by com.armsx2.remoteplay.RemotePlayHost.status
@@ -131,9 +195,16 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
         onDispose {
             viewModel.dismissHandler = null
             EmulationMenuInputController.unbind(viewModel)
+            SessionOrder.finishArranging()
         }
     }
     LaunchedEffect(Unit) { shown = true }
+    // A touch since the pad last moved: the menu reopens on the tab and that tab's scroll, not on the
+    // control the pad left, which selecting again would scroll the page back to.
+    val padActive = com.armsx2.ui.common.PadInput.active.value
+    LaunchedEffect(padActive) {
+        if (!padActive) com.armsx2.ui.MenuPlace.note(viewModel.state.value.tab, inContent = false, controlId = null)
+    }
 
     // Hand pad input to the Friends panel while it is open, and give it back on close.
     //
@@ -164,7 +235,15 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
     // Back closes the friends overlay first when it is up. Without this, opening Friends and
     // pressing Back would dismiss the entire pause menu and resume the game, which is not what
     // anyone means by "go back" from a panel sitting on top of another panel.
-    BackHandler(onBack = { if (friendsOpen) friendsOpen = false else closeMenu() })
+    BackHandler(onBack = {
+        when {
+            DiscSwap.choices.value != null -> DiscSwap.close()
+            peeking -> unpeek()
+            friendsOpen -> friendsOpen = false
+            SessionOrder.arranging -> SessionOrder.finishArranging()
+            else -> closeMenu()
+        }
+    })
 
     state.pendingHardcore?.let { enabling ->
         androidx.compose.runtime.DisposableEffect(Unit) {
@@ -195,7 +274,7 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
             EmulationMenuInputController.tabsHorizontal.value = compact
         }
         AnimatedVisibility(
-            visible = shown,
+            visible = shown && !peeking,
             enter = fadeIn(tween(190, easing = EaseOut)),
             exit = fadeOut(tween(190, easing = EaseIn)),
         ) {
@@ -204,6 +283,19 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.62f))
                     .clickable(onClick = closeMenu),
+            )
+        }
+        // Peeking: the game is all there is to see, and touching it brings the menu back rather
+        // than closing it.
+        if (peeking) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        onClick = unpeek,
+                    ),
             )
         }
         // Right edge by default, left when the user asks for it. Everything that encodes
@@ -219,7 +311,7 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
             modifier = Modifier.align(if (menuLeft) Alignment.CenterStart else Alignment.CenterEnd),
         ) {
             if (compact) {
-                Surface(
+                if (!peeking) Surface(
                     modifier = Modifier
                         .fillMaxHeight()
                         .fillMaxWidth(0.96f)
@@ -236,6 +328,7 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
                         compact = true,
                         modifier = Modifier.fillMaxSize(),
                         onOpenFriends = { friendsOpen = true },
+                        onPeek = peek,
                     )
                 }
             } else {
@@ -253,7 +346,9 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
                         ),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Surface(
+                    if (peeking) {
+                        Spacer(Modifier.weight(1f))
+                    } else Surface(
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         shape = RoundedCornerShape(28.dp),
                         color = MaterialTheme.colorScheme.surface,
@@ -266,6 +361,7 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
                             compact = false,
                             modifier = Modifier.fillMaxSize(),
                             onOpenFriends = { friendsOpen = true },
+                            onPeek = peek,
                         )
                     }
                     Surface(
@@ -275,7 +371,108 @@ fun EmulationMenuScreen(viewModel: EmulationMenuViewModel = viewModel()) {
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
                         shadowElevation = 18.dp,
                     ) {
-                        MenuRail(state.tab, viewModel::selectTab)
+                        MenuRail(state.tab) { tab -> unpeek(); viewModel.selectTab(tab) }
+                    }
+                }
+            }
+        }
+
+        // Show menu, while peeking: at the top on the menu's side, clear of the rail in the wide
+        // layout. The one controller stop while the panel is away.
+        AnimatedVisibility(
+            visible = shown && peeking,
+            enter = fadeIn(tween(160, easing = EaseOut)),
+            exit = fadeOut(tween(120, easing = EaseIn)),
+            modifier = Modifier.align(if (menuLeft) Alignment.TopStart else Alignment.TopEnd),
+        ) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                com.armsx2.ui.settings.LocalNavLayer provides PEEK_NAV_LAYER,
+            ) {
+                val inset = if (compact) 12.dp else 12.dp + 76.dp + 10.dp
+                Surface(
+                    onClick = unpeek,
+                    modifier = Modifier
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(
+                            top = 14.dp,
+                            start = if (menuLeft) inset else 0.dp,
+                            end = if (menuLeft) 0.dp else inset,
+                        )
+                        .controllerFocusable("menu.peek.show", RoundedCornerShape(16.dp), onConfirm = unpeek),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    shadowElevation = 12.dp,
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("☰", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                        Text(str("menu.peek.show"), style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+
+        // Swap Disc's chooser: this game's other discs, over the menu as Friends is, and for the
+        // same reason (a Dialog's own window would take the pad away from the menu).
+        AnimatedVisibility(
+            visible = choosingDisc,
+            enter = fadeIn(tween(160, easing = EaseOut)),
+            exit = fadeOut(tween(140, easing = EaseIn)),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable { DiscSwap.close() },
+            )
+        }
+        AnimatedVisibility(
+            visible = choosingDisc,
+            enter = fadeIn(tween(190, easing = EaseOut)),
+            exit = fadeOut(tween(150, easing = EaseIn)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth(if (compact) 0.94f else 0.6f)
+                    .widthIn(max = 620.dp)
+                    .heightIn(max = maxHeight * 0.9f)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                shadowElevation = 24.dp,
+            ) {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        com.armsx2.ui.settings.LocalNavLayer provides DISCS_NAV_LAYER,
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 4.dp, top = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(str("action.swapDisc"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    str("action.swapDisc.detail"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                onClick = DiscSwap::close,
+                                modifier = Modifier.controllerFocusable("menu.discs.close", onConfirm = DiscSwap::close),
+                            ) { Text(str("action.close")) }
+                        }
+                        discChoices.orEmpty().forEachIndexed { index, game -> DiscChoiceRow(game, "menu.disc.$index") }
+                        DiscChoiceBrowse()
                     }
                 }
             }
@@ -365,6 +562,7 @@ private fun MenuPage(
     compact: Boolean,
     modifier: Modifier,
     onOpenFriends: () -> Unit,
+    onPeek: () -> Unit,
 ) {
     val tabScrollStates = remember {
         EmulationMenuTab.entries.associateWith {
@@ -386,13 +584,18 @@ private fun MenuPage(
     androidx.compose.runtime.CompositionLocalProvider(
         com.armsx2.ui.settings.LocalSettingsScrollState provides scrollState,
     ) {
+        // The arrange view belongs to the first tab; leaving the tab closes it, keeping the order.
+        LaunchedEffect(state.tab) { if (state.tab != EmulationMenuTab.Session) SessionOrder.finishArranging() }
         Column(
             modifier
+                .onGloballyPositioned { SessionOrder.viewport = it.boundsInRoot() }
+                // Swipe sideways for the next or previous tab, as well as tapping the rail.
+                .swipeBetweenTabs { viewModel.cycleTab(it) }
                 .verticalScroll(scrollState)
                 .padding(bottom = 18.dp),
         ) {
             if (compact) CompactMenuTabs(state.tab, viewModel::selectTab)
-            MenuHeader(compact, state.hardcore, state.richPresence, state.gameCRC, onOpenFriends)
+            MenuHeader(compact, state.hardcore, state.richPresence, state.gameCRC, onOpenFriends, onPeek)
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 8.dp),
                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.34f),
@@ -425,15 +628,27 @@ private fun MenuPage(
 
 @Composable
 private fun CompactMenuTabs(selected: EmulationMenuTab, onSelect: (EmulationMenuTab) -> Unit) {
+    // The strip scrolls itself to the selected tab, so it stays reachable on a narrow screen. Not
+    // bringIntoView: the strip sits at the top of the page, which would be scrolled back up with it,
+    // losing the place the page reopens at.
+    val strip = rememberScrollState()
+    val starts = remember { androidx.compose.runtime.mutableStateMapOf<EmulationMenuTab, Int>() }
+    val selectedStart = starts[selected]
+    LaunchedEffect(selected, selectedStart) {
+        selectedStart?.let { runCatching { strip.animateScrollTo((it - 24).coerceAtLeast(0)) } }
+    }
     Row(
         Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
+            .horizontalScroll(strip)
             .padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         EmulationMenuTab.entries.forEach { tab ->
-            MenuTab(tab, tab == selected, onSelect)
+            MenuTab(
+                tab, tab == selected, onSelect,
+                Modifier.onGloballyPositioned { starts[tab] = it.positionInParent().x.toInt() },
+            )
         }
     }
 }
@@ -489,20 +704,17 @@ private fun MenuRailTab(tab: EmulationMenuTab, active: Boolean, onSelect: (Emula
 }
 
 @Composable
-private fun MenuTab(tab: EmulationMenuTab, active: Boolean, onSelect: (EmulationMenuTab) -> Unit) {
-    // Keep the active tab scrolled into view so controller nav reaches tabs that fall off
-    // the rail on short screens — e.g. the 7th "Achievements" (RA) tab on a Retroid Pocket
-    // in landscape. Mirrors the settings-hub / library camera-follow. Resolves against the
-    // nearest scrollable ancestor, so it works for both the vertical rail and the compact
-    // horizontal strip.
-    val bring = remember { BringIntoViewRequester() }
-    LaunchedEffect(active) { if (active) runCatching { bring.bringIntoView() } }
+private fun MenuTab(
+    tab: EmulationMenuTab,
+    active: Boolean,
+    onSelect: (EmulationMenuTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Surface(
         onClick = { onSelect(tab) },
-        modifier = Modifier
+        modifier = modifier
             .widthIn(min = 132.dp, max = 210.dp)
-            .padding(vertical = 3.dp)
-            .bringIntoViewRequester(bring),
+            .padding(vertical = 3.dp),
         shape = RoundedCornerShape(14.dp),
         color = if (active) MaterialTheme.colorScheme.primaryContainer
         else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.56f),
@@ -566,6 +778,7 @@ private fun MenuHeader(
     richPresence: String,
     gameCRC: String,
     onOpenFriends: () -> Unit,
+    onPeek: () -> Unit,
 ) {
     val game = MainActivityRuntime.currentGame.value
     Row(
@@ -645,6 +858,24 @@ private fun MenuHeader(
             Modifier.align(Alignment.CenterVertically),
         )
 
+        // Hide the menu to see the game behind it, still paused, for text that leaves the screen
+        // too quickly to read any other way.
+        Spacer(Modifier.width(8.dp))
+        val peekLabel = str("menu.peek")
+        Surface(
+            onClick = onPeek,
+            modifier = Modifier
+                .controllerFocusable("menu.peek", RoundedCornerShape(14.dp), onConfirm = onPeek)
+                .semantics { contentDescription = peekLabel },
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+        ) {
+            Box(Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
+                Text("👁", fontSize = 19.sp)
+            }
+        }
+
         // Friends, in the header where it is always visible, with the online count on it. Shown
         // even where Discord is not available: remote play hosting lives behind it too, and
         // hosting does not need Discord. The Discord parts inside hide themselves there.
@@ -670,40 +901,101 @@ private fun MenuHeader(
     }
 }
 
+private const val CARD_SAVES = "card.saveSlots"
+private const val CARD_SCREEN = "card.onScreen"
+
 @Composable
 private fun SessionPane(state: EmulationMenuUiState, viewModel: EmulationMenuViewModel) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val gsDumpQueued = str("gsdump.quick.queued")
-    ActionGrid(
-        actions = listOf(
-            MenuAction(str("action.resume"), str("action.play"), "▶", Success, viewModel::resume),
-            MenuAction(
-                str("action.fastForward"),
-                if (MainActivityRuntime.fastForwardToggleActive) str("action.fastForward.on") else str("action.fastForward.detail"),
-                "⏩",
-                if (MainActivityRuntime.fastForwardToggleActive) Success else null,
-            ) { MainActivityRuntime.instance?.toggleFastForward(); viewModel.resume() },
-            MenuAction(str("memcard.restart"), str("action.reset"), "↻", null, MainActivityRuntime::restart),
-            MenuAction(str("action.swapDisc"), str("action.swapDisc.detail"), "⏏", null, MainActivityRuntime::promptSwapDisc),
-            // Here and not only in Settings > Renderer, where it sat at the bottom of a long page:
-            // a GS dump is what gets asked for when someone reports a graphics bug, and this is
-            // one tap from the game. It also resumes, because the dump is of the NEXT frame the GS
-            // draws, and none is drawn while this menu holds the game paused.
-            MenuAction(str("renderer.gsDump.label"), str("gsdump.quick.detail"), "⧉", null) {
+    val actions = listOf(
+        MenuAction(str("action.resume"), str("action.play"), "▶", Success, key = "resume", action = viewModel::resume),
+        MenuAction(
+            str("action.fastForward"),
+            if (MainActivityRuntime.fastForwardToggleActive) str("action.fastForward.on") else str("action.fastForward.detail"),
+            "⏩",
+            if (MainActivityRuntime.fastForwardToggleActive) Success else null,
+            key = "fastForward",
+        ) { MainActivityRuntime.instance?.toggleFastForward(); viewModel.resume() },
+        MenuAction(str("memcard.restart"), str("action.reset"), "↻", null, key = "restart", action = MainActivityRuntime::restart),
+        MenuAction(str("action.swapDisc"), str("action.swapDisc.detail"), "⏏", null, key = "swapDisc", action = DiscSwap::open),
+        // Here and not only in Settings > Renderer, where it sat at the bottom of a long page:
+        // a GS dump is what gets asked for when someone reports a graphics bug, and this is
+        // one tap from the game. It also resumes, because the dump is of the NEXT frame the GS
+        // draws, and none is drawn while this menu holds the game paused.
+        //
+        // It is now a choice: keep the dump in the snaps folder as before, or start a problem
+        // report with a fresh dump of this scene.
+        MenuAction(str("renderer.gsDump.label"), str("gsdump.quick.detail"), "⧉", null, key = "gsDump") {
+            com.armsx2.ui.bugreport.askGsDumpChoice {
                 runCatching { kr.co.iefriends.pcsx2.NativeApp.captureGsDump(1) }
                 android.widget.Toast.makeText(context, gsDumpQueued, android.widget.Toast.LENGTH_LONG).show()
                 viewModel.resume()
-            },
-        ) + arcadeActions(viewModel) + listOf(
-            MenuAction(str("action.close"), MainActivityRuntime.currentGame.value?.title.orEmpty(), "■", Danger) {
-                MainActivityRuntime.closeGame()
-            },
-        ),
+            }
+        },
+        // Best place to report graphics and slowness: the scene is still here to capture.
+        MenuAction(str("bugreport.menu.title"), str("bugreport.menu.detail"), "⚑", null, key = "bugReport") {
+            com.armsx2.ui.bugreport.BugReportFlow.openInGame(context)
+        },
+    ) + arcadeActions(viewModel) + listOf(
+        MenuAction(str("action.close"), MainActivityRuntime.currentGame.value?.title.orEmpty(), "■", Danger, key = "close") {
+            MainActivityRuntime.closeGame()
+        },
     )
+    val savesTitle = str("savestate.title.loadManage")
+    val screenTitle = str("tab.overlay")
+    // Load / Manage Saves right under the actions (below Close), above the long on-screen card.
+    val order = SessionOrder.ordered(actions.map { it.key } + listOf(CARD_SAVES, CARD_SCREEN))
+    if (SessionOrder.arranging) {
+        val labels = actions.associate { it.key to (it.glyph to it.title) } +
+            mapOf(CARD_SAVES to ("↥" to savesTitle), CARD_SCREEN to ("▣" to screenTitle))
+        SessionArrangeView(order, labels)
+    } else {
+        // Runs of actions stay one tight list; the cards sit between the runs, wherever the
+        // player has put them.
+        val byKey = actions.associateBy { it.key }
+        val segments = buildList<Any> {
+            var run = mutableListOf<MenuAction>()
+            order.forEach { key ->
+                val action = byKey[key]
+                if (action != null) {
+                    run.add(action)
+                } else {
+                    if (run.isNotEmpty()) { add(run); run = mutableListOf() }
+                    add(key)
+                }
+            }
+            if (run.isNotEmpty()) add(run)
+        }
+        segments.forEach { segment ->
+            if (segment is List<*>) {
+                @Suppress("UNCHECKED_CAST")
+                val run = segment as List<MenuAction>
+                androidx.compose.runtime.key("run:${run.first().key}") { ActionGrid(run) }
+            } else {
+                androidx.compose.runtime.key(segment) {
+                    when (segment) {
+                        CARD_SAVES -> SaveSlotsCard(state, viewModel)
+                        CARD_SCREEN -> OnScreenCard(state, viewModel)
+                    }
+                }
+            }
+        }
+        // The controller's way in: holding a row is touch only.
+        CompactAction(str("menu.arrange.title"), "⇅", Modifier.fillMaxWidth()) {
+            SessionOrder.startArranging()
+            com.armsx2.ui.settings.SettingsControllerNav.focusWhenRegistered(null, "pause.arrange.${order.first()}")
+        }
+    }
+}
+
+@Composable
+private fun OnScreenCard(state: EmulationMenuUiState, viewModel: EmulationMenuViewModel) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     // On-screen display — a single universal on/off (old-UI style); the per-stat
     // toggles live in All Settings. Plus a frame-limit switch so fast-forward is one
     // tap away.
-    SectionCard(str("tab.overlay")) {
+    SectionCard(str("tab.overlay"), onTitleLongPress = { SessionOrder.startArranging() }) {
         // #357: the pause button replaced the settings cog, so it's front-and-centre here. This is
         // "tap to reveal", NOT show/hide: on = the glyph stays hidden until you tap its top-right
         // corner, which surfaces it. Either way that corner always opens this menu, so unlike the
@@ -792,16 +1084,20 @@ private fun SessionPane(state: EmulationMenuUiState, viewModel: EmulationMenuVie
             valueLabel = str(if (menuSide) "overlay.quickMenuSide.left" else "overlay.quickMenuSide.right"),
         ) { _ -> com.armsx2.ui.QuickMenuSide.set(!menuSide) }
     }
-    SectionCard(str("savestate.title.loadManage")) {
+}
+
+@Composable
+private fun SaveSlotsCard(state: EmulationMenuUiState, viewModel: EmulationMenuViewModel) {
+    SectionCard(str("savestate.title.loadManage"), onTitleLongPress = { SessionOrder.startArranging() }) {
         // When each slot was last written. Ten chips numbered 1..10 say nothing about which
         // hold anything or how old they are, so picking a slot to overwrite after a long
         // session was guesswork -- the Save Manager has had the dates all along, but the quick
         // picker is where the choice actually gets made. Read off disk once per menu open;
-        // SaveSlotLookup is blocking, hence produceState rather than a composition-time call.
-        // ★ getGamePathSlot, NOT SaveSlotLookup.
+        // the read is blocking, hence produceState rather than a composition-time call.
+        // ★ getGamePathSlot, NOT SaveCatalog.
         //
-        // SaveSlotLookup exists for the LIBRARY, where nothing is booted and the only way to
-        // find states is to match `<serial> (title).NN.p2s` on disk. In here a VM is running, so
+        // SaveCatalog exists for the LIBRARY, where nothing is booted and the only way to
+        // find states is to match `<serial> (CRC).NN.p2s` on disk. In here a VM is running, so
         // the native side already knows the exact path for each slot — and it is authoritative
         // where the filename match is a guess that silently returns nothing when the serial is
         // absent or formatted differently, which is what made this show "Empty" for every slot.
@@ -898,8 +1194,7 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
     // GS Multi-threading (GV7 front/back split). Restart-required like the renderer /
     // driver above, so it lives in the same group — hit Apply & Restart below to apply.
     // Off (0) = single-threaded; on (any other value, written as 1) = GS rendering on a
-    // second thread. Description shown inline so users who never open full settings
-    // still understand what it does.
+    // second thread.
     MenuSwitchRow(
         str("renderer.gsBackThread.label"),
         settings.display.gsBackThreadMode != 0,
@@ -1146,6 +1441,18 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
     MenuSwitchRow(str("fixes.integerScaling.label"), settings.hwFixes.integerScaling, field = "integerScaling") {
         viewModel.updateSettings { current -> current.copy(hwFixes = current.hwFixes.copy(integerScaling = it)) }
     }
+    com.armsx2.ui.settings.IntSliderRow(
+        label = str("renderer.stretchY.label"),
+        value = settings.output.stretchY.coerceIn(10, 300),
+        min = 10,
+        max = 300,
+        valueFormatter = { "$it%" },
+        onReset = if (settings.output.stretchY != 100) {
+            { viewModel.updateSettings { current -> current.copy(output = current.output.copy(stretchY = 100)) } }
+        } else null,
+        field = "stretchY",
+        onChange = { v -> viewModel.updateSettings { current -> current.copy(output = current.output.copy(stretchY = v)) } },
+    )
     MenuSwitchRow("VSync", settings.display.vsyncEnable, field = "vsyncEnable") {
         viewModel.updateSettings { current -> current.copy(display = current.display.copy(vsyncEnable = it)) }
     }
@@ -1164,6 +1471,34 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
     MenuSwitchRow(str("fixes.syncToHostRefresh.label"), settings.display.syncToHostRefresh, field = "syncToHostRefresh") {
         viewModel.updateSettings { current -> current.copy(display = current.display.copy(syncToHostRefresh = it)) }
     }
+    // Side-by-side VR, here as well as in Settings so it can be set up against the game itself.
+    MenuSwitchRow(str("renderer.vr.label"), settings.output.vrSideBySide, field = "vrSideBySide") {
+        viewModel.updateSettings { current -> current.copy(output = current.output.copy(vrSideBySide = it)) }
+    }
+    if (settings.output.vrSideBySide) {
+        com.armsx2.ui.settings.IntSliderRow(
+            label = str("renderer.vr.size"),
+            value = settings.output.vrSize,
+            min = 30,
+            max = 100,
+            valueFormatter = { "${it}%" },
+            field = "vrSize",
+        ) { v -> viewModel.updateSettings { current -> current.copy(output = current.output.copy(vrSize = v)) } }
+        com.armsx2.ui.settings.IntSliderRow(
+            label = str("renderer.vr.distance"),
+            value = settings.output.vrDistance,
+            min = -100,
+            max = 100,
+            field = "vrDistance",
+        ) { v -> viewModel.updateSettings { current -> current.copy(output = current.output.copy(vrDistance = v)) } }
+        com.armsx2.ui.settings.IntSliderRow(
+            label = str("renderer.vr.height"),
+            value = settings.output.vrHeight,
+            min = -100,
+            max = 100,
+            field = "vrHeight",
+        ) { v -> viewModel.updateSettings { current -> current.copy(output = current.output.copy(vrHeight = v)) } }
+    }
     // RetroArch shaders, end-to-end in-game: toggle → pick a preset → download more.
     // Same composables the Settings renderer tab renders (single definition in ui/common);
     // only the save lambda differs. updateSettings routes through InGameOverlay.saveSettings,
@@ -1179,6 +1514,8 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
         onEnabledChange = { on -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(shaderChainEnabled = on)) } },
         onPresetChange = { path -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(shaderChainPreset = path)) } },
         onParamsChange = { next -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(shaderChainParams = next)) } },
+        scale = settings.graphics.shaderChainScale,
+        onScaleChange = { pct -> viewModel.updateSettings { it.copy(graphics = it.graphics.copy(shaderChainScale = pct)) } },
     )
     com.armsx2.ui.common.ShaderManagerSection()
 }
@@ -1380,8 +1717,37 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
 
 @Composable
 private fun ControlsPane(state: EmulationMenuUiState, viewModel: EmulationMenuViewModel) {
-    MenuSwitchRow(str("pad.onScreenControls.label"), state.touchControlsVisible) {
-        viewModel.toggleTouchControls()
+    // The persisted on-screen controls setting itself, the same value All Settings > Controls
+    // edits, with a button for every choice. This row used to flip a temporary flag that the next
+    // screen touch undid, and after that to step through the choices one tap at a time.
+    val visibilityMode = TouchControls.visibilityMode.intValue
+    val gamepadAttached = TouchControls.gamepadConnected.value
+    SectionCard(str("pad.onScreenControls.label")) {
+        HorizontalOptionRow(
+            options = listOf(
+                TouchControls.VISIBILITY_AUTO to str("backend.renderer.auto"),
+                TouchControls.VISIBILITY_ALWAYS to str("pad.onScreenControls.always"),
+                TouchControls.VISIBILITY_OFF to str("setup.toggle.off"),
+                TouchControls.CHOICE_AUTO_HIDE to str("pad.onScreenControls.autoHide"),
+            ),
+            selected = TouchControls.visibilityChoice(),
+            keyPrefix = "onscreen",
+            onSelect = TouchControls::chooseVisibility,
+        )
+        // Auto and Auto-hide change by themselves, so say what they are doing right now.
+        // Off a handheld, Auto goes by the last button press, which no line here can state.
+        val status = when {
+            visibilityMode == TouchControls.VISIBILITY_AUTO && !TouchControls.autoFollowsGamepad -> null
+            visibilityMode == TouchControls.VISIBILITY_AUTO && gamepadAttached ->
+                str("pad.onScreenControls.nowHidden")
+            visibilityMode == TouchControls.VISIBILITY_AUTO -> str("pad.onScreenControls.nowShown")
+            visibilityMode in 1..10 -> str("pad.onScreenControls.hidesAfter").format(visibilityMode)
+            else -> null
+        }
+        if (status != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     MenuSwitchRow(
         title = str("pad.rumble.label"),
@@ -1463,7 +1829,6 @@ private fun ControlsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
     // Macros — edit each M1-M4 button set here in-game too (physical-trigger binding stays
     // in All Settings › Controls, which hosts the key-capture listener).
     com.armsx2.ui.settings.MacrosSection()
-    // Arcade controls for the arcade game being played: what each button does on its cabinet.
     com.armsx2.arcade.Arcade.sessionGameId.value?.let { com.armsx2.ui.settings.ArcadeControlsSection(it, pickGame = false) }
 }
 
@@ -1484,8 +1849,8 @@ private fun OptionsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVie
     // "▣", is one already proven to render in the shipped font -- "▩" (U+25A9) and "⏻" (U+23FB)
     // come out as tofu boxes on device.
     Spacer(Modifier.height(6.dp))
-    // Volume and Mute, the same two settings as All Settings › Audio, kept within reach while
-    // playing rather than three screens deep. Both apply instantly (applyTo's direct setters).
+    // Volume and Mute: the same two settings as All Settings › Audio. Both apply instantly
+    // (applyTo's direct setters).
     com.armsx2.ui.settings.IntSliderRow(
         label = str("audio.volume.label"),
         value = settings.audio.audioVolume.coerceIn(0, 150),
@@ -1589,6 +1954,15 @@ private fun AchievementsPane(state: EmulationMenuUiState, viewModel: EmulationMe
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        val retroPoints = com.armsx2.RaLibrary.retroPoints.longValue
+                        LaunchedEffect(Unit) { com.armsx2.RaLibrary.refreshRetroPoints() }
+                        if (retroPoints >= 0) {
+                            Text(
+                                "  ·  $retroPoints RetroPoints",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
             }
@@ -1686,19 +2060,19 @@ private fun HardcoreBadge() {
 private fun arcadeActions(viewModel: EmulationMenuViewModel): List<MenuAction> {
     if (com.armsx2.arcade.Arcade.sessionMode.intValue < 0) return emptyList()
     return listOf(
-        MenuAction(str("arcade.coin.p1"), str("arcade.coin.p1.detail"), "¢", null) {
+        MenuAction(str("arcade.coin.p1"), str("arcade.coin.p1.detail"), "¢", null, key = "arcadeCoin1") {
             com.armsx2.arcade.Arcade.insertCoin(0)
             viewModel.resume()
         },
-        MenuAction(str("arcade.coin.p2"), str("arcade.coin.p2.detail"), "¢", null) {
+        MenuAction(str("arcade.coin.p2"), str("arcade.coin.p2.detail"), "¢", null, key = "arcadeCoin2") {
             com.armsx2.arcade.Arcade.insertCoin(1)
             viewModel.resume()
         },
-        MenuAction(str("arcade.service"), str("arcade.service.detail"), "✚", null) {
+        MenuAction(str("arcade.service"), str("arcade.service.detail"), "✚", null, key = "arcadeService") {
             viewModel.resume()
             com.armsx2.arcade.Arcade.pressService()
         },
-        MenuAction(str("arcade.test"), str("arcade.test.detail"), "⚙", null) {
+        MenuAction(str("arcade.test"), str("arcade.test.detail"), "⚙", null, key = "arcadeTest") {
             com.armsx2.arcade.Arcade.toggleTest()
             viewModel.resume()
         },
@@ -1710,24 +2084,32 @@ private data class MenuAction(
     val detail: String,
     val glyph: String,
     val accent: Color?,
+    // Stable across languages and orderings: the saved tab order and the pad's ids use it.
+    val key: String = title,
     val action: () -> Unit,
 )
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun ActionGrid(actions: List<MenuAction>) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        actions.forEachIndexed { index, item ->
-            val id = "pause.action.$index"
+        actions.forEach { item -> androidx.compose.runtime.key(item.key) {
+            // By key, not position: the player can reorder this tab.
+            val id = "pause.action.${item.key}"
             // The registry is the ONE source of truth for which row is selected. The tint used
             // to come from a separate index in the view model that advanced only when a row was
             // ACTIVATED, while the D-pad moved the registry — so the menu drew one selection and
             // moved another, and the row you were pointing at was never the one lit up.
             val active = com.armsx2.ui.settings.SettingsControllerNav.isSelected(id)
             Surface(
-                onClick = item.action,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .controllerFocusable(id, onConfirm = item.action),
+                    .controllerFocusable(id, onConfirm = item.action)
+                    .clip(RoundedCornerShape(16.dp))
+                    .combinedClickable(
+                        onClick = item.action,
+                        onLongClick = { SessionOrder.startArranging() },
+                    ),
                 shape = RoundedCornerShape(16.dp),
                 color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
@@ -1759,13 +2141,234 @@ private fun ActionGrid(actions: List<MenuAction>) {
                     }
                 }
             }
+        } }
+    }
+}
+
+/** One disc of the game in the chooser: its cover, its number and its file. */
+@Composable
+private fun DiscChoiceRow(game: com.armsx2.GameInfo, id: String) {
+    val inDrive = DiscSwap.inDrive(game)
+    val selected = com.armsx2.ui.settings.SettingsControllerNav.isSelected(id)
+    val choose = { DiscSwap.choose(game) }
+    Surface(
+        onClick = choose,
+        modifier = Modifier.fillMaxWidth().controllerFocusable(id, RoundedCornerShape(16.dp), onConfirm = choose),
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+        border = BorderStroke(
+            1.dp,
+            if (selected || inDrive) MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+            else MaterialTheme.colorScheme.outline.copy(alpha = 0.34f),
+        ),
+    ) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            GameCoverArt(game, Modifier.width(38.dp).height(52.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                val file = game.fileName.orEmpty()
+                Text(
+                    DiscSwap.number(file)?.let { str("swapDisc.discNumber").format(it) } ?: game.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    file,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (inDrive) {
+                Spacer(Modifier.width(8.dp))
+                com.armsx2.ui.common.StatusChip(str("swapDisc.inDrive"))
+            }
+        }
+    }
+}
+
+/** The file browser, for a disc that is not in the library or not named like the others. */
+@Composable
+private fun DiscChoiceBrowse() {
+    val id = "menu.disc.browse"
+    val selected = com.armsx2.ui.settings.SettingsControllerNav.isSelected(id)
+    Surface(
+        onClick = DiscSwap::browse,
+        modifier = Modifier.fillMaxWidth().controllerFocusable(id, RoundedCornerShape(16.dp), onConfirm = DiscSwap::browse),
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+        border = BorderStroke(
+            1.dp,
+            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+            else MaterialTheme.colorScheme.outline.copy(alpha = 0.34f),
+        ),
+    ) {
+        Row(Modifier.padding(horizontal = 13.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("📁", fontSize = 19.sp, modifier = Modifier.width(30.dp))
+            Text(str("swapDisc.browse"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+/** The first tab as a plain list of its rows, for putting them in order: drag a row (hold it,
+ *  or grab its handle), or with a controller pick one up with A, move it and put it down with A.
+ *  B puts a picked-up row back, and otherwise closes the view, keeping the order. */
+@Composable
+private fun SessionArrangeView(order: List<String>, labels: Map<String, Pair<String, String>>) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(str("menu.arrange.title"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Text(
+            str("menu.arrange.hint"),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CompactAction(str("common.done"), "✓", Modifier.weight(1f)) {
+                val first = order.firstOrNull()
+                SessionOrder.finishArranging()
+                if (first != null) com.armsx2.ui.settings.SettingsControllerNav.focusWhenRegistered(null, "pause.action.$first")
+            }
+            CompactAction(str("menu.arrange.reset"), "↺", Modifier.weight(1f)) { SessionOrder.resetOrder() }
+        }
+        order.forEach { key ->
+            androidx.compose.runtime.key(key) {
+                val (glyph, title) = labels[key] ?: ("•" to key)
+                ArrangeRow(key, glyph, title)
+            }
         }
     }
 }
 
 @Composable
-internal fun SectionCard(title: String, field: String? = null, content: @Composable ColumnScope.() -> Unit) {
+private fun ArrangeRow(key: String, glyph: String, title: String) {
+    val lifted = SessionOrder.lifted == key
+    val id = "pause.arrange.$key"
+    val selected = com.armsx2.ui.settings.SettingsControllerNav.isSelected(id)
+    val scroll = com.armsx2.ui.settings.LocalSettingsScrollState.current
+    val scope = rememberCoroutineScope()
+    val bring = remember { BringIntoViewRequester() }
+    // A row moved with the controller stays in sight as it goes past the fold. Not a dragged one:
+    // scrolling the list under the finger would move the row again, and again.
+    val index = SessionOrder.indexOf(key)
+    LaunchedEffect(lifted, index) { if (lifted && SessionOrder.movedByPad) runCatching { bring.bringIntoView() } }
+
+    // The row's top in root coordinates, unclipped: boundsInRoot is cut to the visible part of the
+    // list, so a row partly scrolled out reported the wrong top and a drag on it jumped.
+    val rowTop = remember { FloatArray(1) }
+    val drag = Modifier.pointerInput(key) {
+        val handleWidth = 52.dp.toPx()
+        val edge = 44.dp.toPx()
+        val stepPx = 7.dp.toPx()
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            // One gesture per touch. On the handle the row moves as soon as it is dragged; on the rest
+            // of the row only after a hold, so a plain drag there still scrolls the list.
+            val start = (
+                if (down.position.x >= size.width - handleWidth) {
+                    awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+                } else {
+                    awaitLongPressOrCancellation(down.id)
+                }
+                ) ?: return@awaitEachGesture
+            var fingerY = rowTop[0] + start.position.y
+            fun place() {
+                val others = SessionOrder.arrangedKeys().filter { it != key }
+                val target = others.count { k -> (SessionOrder.rowBounds[k]?.center?.y ?: Float.MAX_VALUE) < fingerY }
+                SessionOrder.moveTo(key, target)
+            }
+            SessionOrder.lift(key)
+            // Near the top or bottom of the visible part of the tab, scroll it, so a row can be taken
+            // past the fold.
+            val edgeScroll = scope.launch(Dispatchers.Main) {
+                while (true) {
+                    val view = SessionOrder.viewport
+                    if (scroll != null && view != null) {
+                        val step = when {
+                            fingerY < view.top + edge -> -stepPx
+                            fingerY > view.bottom - edge -> stepPx
+                            else -> 0f
+                        }
+                        if (step != 0f && scroll.dispatchRawDelta(step) != 0f) place()
+                    }
+                    delay(16)
+                }
+            }
+            try {
+                place()
+                drag(start.id) { change ->
+                    change.consume()
+                    fingerY = rowTop[0] + change.position.y
+                    place()
+                }
+            } finally {
+                edgeScroll.cancel()
+                SessionOrder.drop()
+            }
+        }
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bring)
+            .onGloballyPositioned {
+                val p = it.positionInRoot()
+                rowTop[0] = p.y
+                SessionOrder.rowBounds[key] = androidx.compose.ui.geometry.Rect(p, it.size.toSize())
+            }
+            .controllerFocusable(id, onConfirm = {
+                if (SessionOrder.lifted == key) SessionOrder.drop() else SessionOrder.lift(key)
+            })
+            .then(drag),
+        shape = RoundedCornerShape(16.dp),
+        color = when {
+            lifted -> MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+            selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
+        },
+        border = BorderStroke(
+            if (lifted) 2.dp else 1.dp,
+            if (lifted || selected) MaterialTheme.colorScheme.primary.copy(alpha = if (lifted) 1f else 0.72f)
+            else MaterialTheme.colorScheme.outline.copy(alpha = 0.34f),
+        ),
+        shadowElevation = if (lifted) 10.dp else 0.dp,
+    ) {
+        Row(Modifier.padding(horizontal = 13.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                glyph,
+                color = MaterialTheme.colorScheme.primary,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.width(30.dp),
+            )
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            // The handle: the row's drag above treats a touch on this end as a grab at once.
+            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                Text("≡", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SectionCard(
+    title: String,
+    field: String? = null,
+    // Holding the title, where the card can be moved (the first tab's cards).
+    onTitleLongPress: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val tint = com.armsx2.ui.settings.rowTint(field, fillAlpha = 0.42f, outlineAlpha = 0.34f)
+    val latestLongPress by androidx.compose.runtime.rememberUpdatedState(onTitleLongPress)
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(17.dp),
@@ -1775,7 +2378,14 @@ internal fun SectionCard(title: String, field: String? = null, content: @Composa
         Column(Modifier.padding(13.dp)) {
             Text(
                 title,
-                modifier = Modifier.overrideMarker(tint, MaterialTheme.typography.titleSmall.lineHeight),
+                modifier = Modifier
+                    .overrideMarker(tint, MaterialTheme.typography.titleSmall.lineHeight)
+                    .then(
+                        if (onTitleLongPress == null) Modifier
+                        else Modifier.fillMaxWidth().pointerInput(Unit) {
+                            detectTapGestures(onLongPress = { latestLongPress?.invoke() })
+                        },
+                    ),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
             )
@@ -1813,12 +2423,27 @@ private fun FramerateSlider(title: String, value: Float, onValue: (Float) -> Uni
             ),
         ) {
             val label = if (value % 1f == 0f) "${value.toInt()} Hz" else "%.2f Hz".format(value)
-            Text(label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-            Slider(
-                value = value.coerceIn(20f, 120f),
-                onValueChange = { onValue(canonicalFramerate(Math.round(it))) },
-                valueRange = 20f..120f,
-            )
+            // Typed in Hz: a whole number goes through the same stops as the slider (60 is 59.94),
+            // anything else is kept as typed.
+            com.armsx2.ui.settings.TypeableSliderValue(label) { typed ->
+                com.armsx2.ui.settings.firstNumberIn(typed)?.toFloat()?.coerceIn(20f, 120f)?.let { hz ->
+                    onValue(if (hz % 1f == 0f) canonicalFramerate(hz.toInt()) else hz)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                com.armsx2.ui.settings.SliderStepArrow(
+                    com.armsx2.ui.settings.SLIDER_DOWN_GLYPH, str("common.decrease"), enabled = value > 20f,
+                ) { onValue(canonicalFramerate((Math.round(value) - 1).coerceAtLeast(20))) }
+                Slider(
+                    value = value.coerceIn(20f, 120f),
+                    onValueChange = { onValue(canonicalFramerate(Math.round(it))) },
+                    valueRange = 20f..120f,
+                    modifier = Modifier.weight(1f),
+                )
+                com.armsx2.ui.settings.SliderStepArrow(
+                    com.armsx2.ui.settings.SLIDER_UP_GLYPH, str("common.increase"), enabled = value < 120f,
+                ) { onValue(canonicalFramerate((Math.round(value) + 1).coerceAtMost(120))) }
+            }
         }
     }
 }

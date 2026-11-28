@@ -11,7 +11,9 @@
 #include "common/YAML.h"
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <set>
 
@@ -23,9 +25,23 @@ TEST(GameListDatabase, ValidatesAllDeclaredDiscSetsAndAuditsFallbackCoverage)
 	Error error;
 	auto tree = ParseYAMLFromString(ryml::to_csubstr(*contents), ryml::to_csubstr("GameIndex.yaml"), &error, true);
 	ASSERT_TRUE(tree.has_value()) << error.GetDescription();
+	// GameDatabase loads once per process via std::call_once. Stage both GameIndex.yaml and the
+	// mobile overlay into one resources folder so tests running later in core_test (such as
+	// IopThreadGameDb) still see the overlay entries.
+	namespace fs = std::filesystem;
+	const fs::path temp_dir = fs::temp_directory_path() /
+		("armsx2-gamelist-gamedb-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+	fs::create_directories(temp_dir);
+	fs::copy_file(database_path, temp_dir / "GameIndex.yaml");
+	fs::copy_file(Path::ToNativePath(GAME_LIST_TEST_OVERLAY_PATH), temp_dir / "armsx2_overrides.yaml");
+
 	const std::string old_resources = EmuFolders::Resources;
-	ScopedGuard restore_resources = [&old_resources]() { EmuFolders::Resources = old_resources; };
-	EmuFolders::Resources = std::string(Path::GetDirectory(database_path));
+	ScopedGuard restore_resources = [&old_resources, &temp_dir]() {
+		EmuFolders::Resources = old_resources;
+		std::error_code ignored;
+		fs::remove_all(temp_dir, ignored);
+	};
+	EmuFolders::Resources = temp_dir.string();
 	std::vector<GameList::Entry> entries;
 	std::map<std::string, std::vector<size_t>> declared;
 	std::map<std::string, std::string> regions;

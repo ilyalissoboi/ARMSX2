@@ -66,6 +66,7 @@
 #include "pcsx2/Achievements.h"
 #include "pcsx2/DebugTools/Debug.h"
 #include "pcsx2/GS/GS.h"
+#include "pcsx2/R5900IssueModel.h"
 #include "pcsx2/MTGS.h"
 #include "pcsx2/Host.h"
 #include "pcsx2/INISettingsInterface.h"
@@ -79,6 +80,7 @@
 #include "pcsx2/Memory.h"
 #include "pcsx2/R5900.h"
 #include "pcsx2/SIO/Pad/Pad.h"
+#include "pcsx2/SIO/Pad/PadScript.h"
 #include "pcsx2/EECycleRate.h"
 #include "pcsx2/VMManager.h"
 #include "pcsx2/VUmicro.h"
@@ -86,6 +88,7 @@
 // --statereport decode targets
 #include "pcsx2/CDVD/CDVD.h"
 #include "pcsx2/Counters.h"
+#include "pcsx2/GameDatabase.h"
 #include "pcsx2/Gif_Unit.h"
 #include "pcsx2/IopCounters.h"
 #include "pcsx2/MTVU.h"
@@ -93,6 +96,11 @@
 #include "pcsx2/Vif_Dma.h"
 
 #include "pcsx2/ee_divtrace.h"
+#ifndef XXH_versionNumber
+#define XXH_STATIC_LINKING_ONLY 1
+#define XXH_INLINE_ALL 1
+#include <xxhash.h>
+#endif
 
 #if defined(ARCH_ARM64)
 #include "pcsx2/arm64/iR5900-arm64.h"
@@ -175,6 +183,9 @@ static MemorySettingsInterface s_settings_interface;
 // Parsed command-line state, read by the CPU thread.
 static RunMode s_mode = RunMode::None;
 static std::string s_iso_path;
+static bool s_no_disc = false;            // --nodisc: boot the BIOS with the tray empty, then load the savestate
+static std::string s_gamedb_serial;       // --gamedb <serial>[:<crc>]: run the --nodisc boot under this game's GameDB entry
+static uint32_t s_gamedb_crc = 0;
 static std::string s_savestate_path;
 static uint32_t s_frames = 300;
 static bool s_no_console = false;
@@ -216,6 +227,7 @@ struct SetOverride
 };
 static std::vector<SetOverride> s_set_overrides; // --set Section/Key=Value (repeatable)
 static u32 s_iop_stats_every = 0;      // --iop-stats-every N: in a --liverun, log the IOP thread's Threaded counters every N frames
+static bool s_frame_limiter = false;   // --frame-limiter: a --liverun at the nominal frame rate (the limiter sleeps the EE as it does on a device)
 static bool s_stress = false;          // --iop-stress <seed>: a --liverun that does random lifecycle things between frames
 static u32 s_stress_seed = 1;
 static u32 s_pause_toggle_at = 0;      // --pause-toggle N: in a --liverun, flip the IOP thread setting while the VM is paused after frame N
@@ -230,27 +242,21 @@ static u64 s_rec_fallback_fpu_mask[EERecFallback::kFpuIdCount / 64] = {~0ull, ~0
 static u64 s_rec_fallback_vu_mask[EERecFallback::kCop2VuIdCount / 64] = {~0ull, ~0ull, ~0ull, ~0ull}; // per-VU-macro-op filter
 #endif
 
-// ---------------------------------------------------------------------------
 // --ee-rate-script / --ee-rate-hitch
 //
-// Drives EECycleRate::ApplyEffective from the runner's own (CPU) thread at
-// deterministic outer frame boundaries — between Execute() calls, never from
-// inside guest execution. That is the same seam the governor will use, so this
-// exercises the real transition path: store the effective selector, reset the
-// EE recompiler and microVU0, and nothing else.
+// Drives EECycleRate::ApplyEffective from the runner's CPU thread between Execute() calls, never from inside guest
+// execution. That is the seam the governor uses, so it exercises the real transition path: store the effective
+// selector, reset the EE recompiler and microVU0, and nothing else.
 //
-// Two things it checks that nothing else can:
-//   * a transition must not reset the IOP recompiler, microVU1 or the VIF
-//     unpack dynarec. None of them bake the EE selector, and under MTVU a VU1
-//     reset reaches across a thread. The run fails if any of their generation
+// It checks two things:
+//   * a transition must not reset the IOP recompiler, microVU1 or the VIF unpack dynarec. None of them bake the
+//     EE selector, and under MTVU a VU1 reset reaches across a thread. The run fails if any of their generation
 //     counters moves.
-//   * how long the rebuild actually costs. --ee-rate-hitch N reports the median
-//     of the N frames before each transition and the wall time of the N frames
-//     after it, so the excess is measurable here and on the device.
+//   * how long the rebuild costs. --ee-rate-hitch N reports the median of the N frames before each transition and
+//     the wall time of the N frames after it.
 //
-// The script uses ABSOLUTE effective selectors and is bound by the same window
-// the governor is: [configured - 2, configured], floored at -3.
-// ---------------------------------------------------------------------------
+// The script uses absolute effective selectors and is bound by the governor's window: [configured - 2, configured],
+// floored at -3.
 
 struct EeRateStep
 {
@@ -293,10 +299,9 @@ static bool ValidateEeRateScript()
 	return ok;
 }
 
-// End-of-run census of the EE recompiler's charge sites. Same four numbers the
-// EERATE transition line carries, for the state the run finished in — a run
-// with no transitions at all still gets to say how big the working set got and
-// what fraction of it a patch pass could not repair in place.
+// End-of-run census of the EE recompiler's charge sites: the numbers the EERATE transition line carries, for the
+// state the run finished in, so a run with no transitions still reports its working set and the fraction of it
+// a patch pass could not repair in place.
 static void ReportEeChargeCensus(const char* when)
 {
 #if defined(ARCH_ARM64)
@@ -328,7 +333,6 @@ public:
 	{
 	}
 
-	// Between Execute() calls, before the frame with this index runs.
 	void BeforeFrame(uint32_t frame)
 	{
 		for (const EeRateStep& step : s_ee_rate_script)
@@ -339,7 +343,6 @@ public:
 		}
 	}
 
-	// After Execute() returned for this frame.
 	void AfterFrame(double ms)
 	{
 		if (s_ee_rate_hitch == 0)
@@ -363,9 +366,7 @@ private:
 		const EECycleRate::ResetGenerations before = EECycleRate::GetResetGenerations();
 		const s8 old = EECycleRate::GetEffective();
 
-		// Read before the transition, not after: the EE reset clears both, so
-		// afterwards they are zero and say nothing. This is the working set the
-		// transition is about to throw away.
+		// Read before the transition: the EE reset clears these counts.
 #if defined(ARCH_ARM64)
 		const u32 live_blocks = recEeGetLiveBlockCount();
 		const u32 charge_sites = recEeGetChargeSiteCount();
@@ -381,21 +382,16 @@ private:
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		const EECycleRate::ResetGenerations after = EECycleRate::GetResetGenerations();
 
-		// Where the transition time actually went. The EE reset defers when it
-		// is called mid-execute, so "Cpu->Reset() call" is not the same number
-		// as "the EE rebuild" — the driver runs between Execute() calls, where
-		// they coincide, but the governor does not. Report both, and say
-		// whether the rebuild belongs to this transition (its generation stamp
-		// matches the post-transition EE generation) or to an earlier one.
+		// Report the Cpu->Reset() call and the EE rebuild separately: the EE reset defers when called mid-execute,
+		// so they differ for the governor (they coincide here, between Execute() calls). The rebuild belongs to this
+		// transition when its generation stamp matches the post-transition EE generation, else to an earlier reset.
 		const EECycleRate::TransitionCost cost = EECycleRate::GetLastTransitionCost();
 		const EECycleRate::TransitionPath path = EECycleRate::GetLastTransitionPath();
 		const double tick_ms = 1000.0 / static_cast<double>(GetTickFrequency());
 		const bool rebuild_is_ours = (cost.ee_rebuild_generation == after.ee) && (after.ee != before.ee);
 
-		// A request for the selector already in force returns before the path is
-		// recorded, so the struct still describes an EARLIER transition. Print
-		// nothing from it rather than reprinting stale numbers as if they
-		// belonged to this frame.
+		// A request for the selector already in force returns before the path is recorded, so `path` still
+		// describes an earlier transition; don't print it.
 		const std::string path_text = (old == selector)
 			? std::string("EE path unchanged (the selector was already there)")
 			: fmt::format("EE path {} ({}), patch pass {:.3f} ms, {} sites patched, {} orphaned, "
@@ -428,11 +424,8 @@ private:
 			return;
 		}
 
-		// The acceptance test for the immediate-patching path, stated as the
-		// inversion of the one above it: a transition that reports PATCHED must
-		// NOT have reset the EE recompiler. If the generation moved anyway, the
-		// pass did not actually replace the reset and every timing number from
-		// this run is measuring the old path under a new name.
+		// A transition that reports PATCHED must not have reset the EE recompiler. If the generation moved anyway,
+		// the patch pass did not replace the reset and the timings are of the reset path.
 		if (old != selector && path.patched && after.ee != before.ee)
 		{
 			Console.ErrorFmt("EERATE[{}] frame {}: the transition reported PATCHED but the EE recompiler "
@@ -879,6 +872,13 @@ struct HostAction
 static std::vector<HostAction> s_host_actions;
 static std::vector<std::string> s_host_actions_pending; // delivered at the next vsync
 
+// --pad-script <file> / --pad-record <file>: a pad script played, or the pad input recorded, from the savestate load of
+// a liverun (PadScript.h). --frame-hashes <file>: one line per frame of hashes of the machine's state, for comparing
+// two runs of the same script.
+static std::string s_pad_script_path;
+static std::string s_pad_record_path;
+static std::string s_frame_hashes_path;
+
 // Work posted with Host::RunOnCPUThread. Tasks run outside the lock, so one that posts more cannot deadlock.
 static void DrainCpuThreadTasks()
 {
@@ -901,8 +901,8 @@ static void DrainCpuThreadTasks()
 
 void Host::PumpMessagesOnCPUThread()
 {
-	// Headless — no platform message pump, apart from the --settings-churn change a player's settings
-	// dialog would deliver at this point: from inside the EE's event test, while the VM runs.
+	// Headless: no platform message pump, apart from the --settings-churn change, delivered here as a settings
+	// dialog would, from inside the EE's event test while the VM runs.
 	if (s_churn_pending)
 	{
 		s_churn_pending = false;
@@ -917,7 +917,6 @@ void Host::PumpMessagesOnCPUThread()
 		Console.WriteLn(fmt::format("eerunner: changed the disc to '{}': {}", s_change_disc_path, ok ? "ok" : "failed"));
 	}
 
-	// --host-action: a hotkey pressed and released.
 	if (!s_host_actions_pending.empty())
 	{
 		const std::vector<std::string> pending = std::exchange(s_host_actions_pending, {});
@@ -1013,6 +1012,7 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --localize / --repro: aliases of --stepdiff (the old jittery frame-boundary funnel was removed).\n");
 	std::fprintf(stderr, "  --selfcheck: Characterize run-to-run determinism (interp only). Expected to flag benign ~10-cycle\n");
 	std::fprintf(stderr, "               pause-point sampling jitter; use it to understand the noise floor, not as a gate.\n");
+	std::fprintf(stderr, "  --ee-charge-extra-per1024 <n>: scale every EE charge by (1024 + n) / 1024 (test hook builds)\n");
 	std::fprintf(stderr, "  --rec-fallback <groups>: comma-separated EE opcode groups to force through the INTERPRETER\n");
 	std::fprintf(stderr, "               instead of native codegen, with everything else still JIT. Bisects \"the EE JIT\n");
 	std::fprintf(stderr, "               miscomputes something\" down to one emitter family without a rebuild per hypothesis:\n");
@@ -1040,7 +1040,7 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "               write <prefix>fNNNNN.png every N frames from frame F. A visual oracle for a\n");
 	std::fprintf(stderr, "               bug whose only symptom is on screen: the PNG series is what a headless run\n");
 	std::fprintf(stderr, "               can be judged on.\n");
-	std::fprintf(stderr, "  --renderer <null|vk|ogl|sw>: GS renderer (default null). Use vk on Intel GPUs / boxes where\n");
+	std::fprintf(stderr, "  --renderer <null|nullhw|vk|ogl|sw>: GS renderer (default null). Use vk on Intel GPUs / boxes where\n");
 	std::fprintf(stderr, "               the auto-check declines Vulkan and the surfaceless GL path fails to open GS.\n");
 	std::fprintf(stderr, "  --statereport: load the savestate, print a field-level decode of every serialized timebase\n");
 	std::fprintf(stderr, "               (EE cycle/COP0 Count pair, rcnt bases, vsync phase, EE<->IOP skew, IOP counters,\n");
@@ -1066,6 +1066,11 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --savestate <file>: Savestate to load after Initialize (required).\n");
 	std::fprintf(stderr, "  --frames N: Number of frames to run (default 300).\n");
 	std::fprintf(stderr, "  --iso <file>: Game ISO/disc to mount (required so the savestate has its disc).\n");
+	std::fprintf(stderr, "  --nodisc: no disc in the tray; the game runs from the savestate's RAM until it reads the\n");
+	std::fprintf(stderr, "               disc. Without --gamedb the GameDB fixes do not apply. Not with --iso.\n");
+	std::fprintf(stderr, "  --gamedb <serial>[:<crc hex>]: with --nodisc, run under this game's serial and disc CRC, so its\n");
+	std::fprintf(stderr, "               GameDB fixes, game settings file and patches apply as they do with the disc\n");
+	std::fprintf(stderr, "               (e.g. SLUS-21050:BEBF8793; the serial and crc of a problem report's game).\n");
 	std::fprintf(stderr, "  --perf-jitdump: Emit a Linux perf jitdump (under EmuFolders::Cache) so `perf inject --jit`\n");
 	std::fprintf(stderr, "               resolves EE_/VU0_/VU1_/IOP_/VIF_ JIT block symbols. Profiling only; with --liverun it\n");
 	std::fprintf(stderr, "               also honors an explicit --renderer null. Requires a USE_PERF_JITDUMP build.\n");
@@ -1078,8 +1083,9 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --twin-label <name>: label stamped into the .twin header (e.g. armsx2-master / jit-transplant).\n");
 	std::fprintf(stderr, "  --twin-ram-at <frame>: also dump raw EE RAM+scratch at that frame (interp + jit passes) to\n");
 	std::fprintf(stderr, "               <prefix>.f<N>.{interp,jit}.bin, for offline page/region diffing across builds.\n");
-	std::fprintf(stderr, "  --dump-config <path>: boot far enough for GameDB to apply, write the EFFECTIVE EmuConfig INI,\n");
-	std::fprintf(stderr, "               and exit. Diff the two trees' dumps FIRST - config drift is the cheapest bug class.\n");
+	std::fprintf(stderr, "  --dump-config <path>: write the EFFECTIVE EmuConfig INI and exit. With --savestate the state is\n");
+	std::fprintf(stderr, "               loaded first, so the dump holds the GameDB fixes the game runs under. Diff the two\n");
+	std::fprintf(stderr, "               trees' dumps FIRST - config drift is the cheapest bug class.\n");
 	std::fprintf(stderr, "  --mkstate <out.p2s>: run --frames under the production JIT (from --savestate if given, else a\n");
 	std::fprintf(stderr, "               cold disc boot) and write a savestate. Bootstrap twindiff states on the WORKING\n");
 	std::fprintf(stderr, "               binary, positioned BEFORE the corrupting computation (e.g. before a level load).\n");
@@ -1097,6 +1103,10 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "               list: Mute, IncreaseVolume, DecreaseVolume, ToggleTurbo, ToggleSlowMotion, SwapMemCards ...) at\n");
 	std::fprintf(stderr, "               frame N, from the CPU thread, as the input manager does for a bound key, with the pause hold of the\n");
 	std::fprintf(stderr, "               frame-by-frame liverun let go, as a running VM has none. Repeatable.\n");
+	std::fprintf(stderr, "  --pad-script <file>: in a --liverun, play this pad script (SIO/Pad/PadScript.h), frame 0 at the savestate load.\n");
+	std::fprintf(stderr, "  --pad-record <file>: in a --liverun, record the pad input as a pad script, frame 0 at the savestate load.\n");
+	std::fprintf(stderr, "  --frame-hashes <file>: in a --liverun, write one line per frame: frame, EE cycle, hashes of the EE registers,\n");
+	std::fprintf(stderr, "               EE RAM and scratchpad, IOP RAM, VU0 and VU1 memory. Two runs from one state compare line by line.\n");
 	std::fprintf(stderr, "  --iop-assert-log: an IOP thread ownership assert (a Devel build's IOP_SIDE_ASSERT/EE_SIDE_ASSERT) logs\n");
 	std::fprintf(stderr, "               the first violation at each site and the run goes on, instead of stopping at the first. The\n");
 	std::fprintf(stderr, "               IOPTHREAD: line at the end of the run says how many there were.\n");
@@ -1107,9 +1117,21 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "               frame N, as a settings dialog does on a paused VM, and log the mode and the thread before and after as PAUSE-TOGGLE:.\n");
 	std::fprintf(stderr, "  --iop-min-slice N: Threaded IOP thread: S_min, the budget in EE cycles the IOP lets build up before it runs a\n");
 	std::fprintf(stderr, "               slice (design 5.3). Default 0 (run whenever there is budget). A measurement knob, not a setting.\n");
+	std::fprintf(stderr, "  --iop-lockstep-skew N: Lockstep IOP thread (iopThread and iopThreadLockstep on): keep the IOP N EE cycles behind the EE\n");
+	std::fprintf(stderr, "               at every handoff instead of catching it up, apply EE-to-IOP items when the IOP's clock reaches their stamp, and\n");
+	std::fprintf(stderr, "               defer EE-started SIF0/SIF1 pumps. 0 (default) is plain Lockstep. Deterministic. A test knob, not a setting;\n");
+	std::fprintf(stderr, "               not for runs that save or load states.\n");
+	std::fprintf(stderr, "  --frame-limiter: in a --liverun, run at the nominal frame rate instead of unlimited, so the EE sleeps in the frame limiter as it does on a\n");
+	std::fprintf(stderr, "               device. A measurement knob.\n");
+	std::fprintf(stderr, "  --iop-late-trace: print an IOPLATE-FRAME: line per frame with that frame's late-reply counts (the IOPLATE: lines at the end of the run\n");
+	std::fprintf(stderr, "               are always printed with the IOP thread on). A measurement knob, not a setting.\n");
 	std::fprintf(stderr, "  --iop-spin-hint yield|isb: the instruction the Threaded spin loops use between looks (default yield).\n");
 	std::fprintf(stderr, "  --iop-idle-spin-us N: Threaded IOP thread: how long an idle IOP watches the watermark before it sleeps, in\n");
 	std::fprintf(stderr, "               microseconds (0 sleeps at once). Default: the built-in window. A measurement knob, not a setting.\n");
+	std::fprintf(stderr, "  --iop-lockstep-skew-holds: with --iop-lockstep-skew N > 0, do not defer EE-started SIF0/SIF1 pumps: hold, as a Threaded hold\n");
+	std::fprintf(stderr, "               does. The IOP is run up to the EE's cycle (items due on the way applied), the pump runs at once, and the skew then\n");
+	std::fprintf(stderr, "               re-grows as the EE runs on. A test knob. Does nothing with a skew of 0.\n");
+	std::fprintf(stderr, "  --iop-lockstep-skew-holds-sif0 / --iop-lockstep-skew-holds-sif1: the same for one channel only; the other is deferred.\n");
 	std::fprintf(stderr, "  --iop-stats-every N: in a --liverun, log the Threaded IOP counters per frame every N frames. The IOPSTATS: line\n");
 	std::fprintf(stderr, "               at the end of the run gives the whole-run figures.\n");
 	std::fprintf(stderr, "  --set Section/Key=Value: base-layer settings override, applied after the harness pinning\n");
@@ -1378,23 +1400,12 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 			else if (CHECK_ARG("--vuaot-sync"))
 			{
 				// The vu-aot tier's deterministic mode: every background compile is waited
-				// for and published where it was asked for (the synchronous tier's timing),
-				// so two runs compile the same things at the same dispatches.
+				// for and built into a tiered body where it was asked for, so two runs
+				// compile the same things at the same dispatches.
 #if defined(ARCH_ARM64) && defined(PCSX2_RECOMPILER_TESTS)
 				vuaot::live::SetSynchronous(true);
 #else
 				Console.Warning("--vuaot-sync needs an arm64 build with the recompiler test hooks.");
-#endif
-				continue;
-			}
-			else if (CHECK_ARG("--vuaot-no-install"))
-			{
-				// Loaded vu-aot sidecars are used as plans only: no saved region code is installed, the
-				// worker compiles every region again (the plan-only half, for A/B against the install).
-#if defined(ARCH_ARM64) && defined(PCSX2_RECOMPILER_TESTS)
-				vuaot::live::SetInstallEnabled(false);
-#else
-				Console.Warning("--vuaot-no-install needs an arm64 build with the recompiler test hooks.");
 #endif
 				continue;
 			}
@@ -1495,6 +1506,21 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				s_host_actions.push_back({at.value(), std::string(StringUtil::StripWhitespace(argv[++i]))});
 				continue;
 			}
+			else if (CHECK_ARG_PARAM("--pad-script"))
+			{
+				s_pad_script_path = StringUtil::StripWhitespace(argv[++i]);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--pad-record"))
+			{
+				s_pad_record_path = StringUtil::StripWhitespace(argv[++i]);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--frame-hashes"))
+			{
+				s_frame_hashes_path = StringUtil::StripWhitespace(argv[++i]);
+				continue;
+			}
 			else if (CHECK_ARG_PARAM("--no-vm-vuaot-flips"))
 			{
 				// A list of 0 and 1 separated by commas. Before the VM boots (and so with no VM running) the
@@ -1551,6 +1577,32 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				IopThread::SetThreadedMinSlice(v.value());
 				continue;
 			}
+			else if (CHECK_ARG_PARAM("--iop-lockstep-skew"))
+			{
+				const auto v = StringUtil::FromChars<s64>(argv[++i]);
+				if (!v.has_value() || v.value() < 0 || v.value() > IopThread::kMaxLag)
+				{
+					Console.Error(fmt::format("--iop-lockstep-skew expects a number of EE cycles, 0 to {}.", IopThread::kMaxLag));
+					return false;
+				}
+				IopThread::SetLockstepSkew(v.value());
+				continue;
+			}
+			else if (CHECK_ARG("--iop-lockstep-skew-holds"))
+			{
+				IopThread::SetLockstepSkewHolds(true);
+				continue;
+			}
+			else if (CHECK_ARG("--iop-lockstep-skew-holds-sif0"))
+			{
+				IopThread::SetLockstepSkewHoldChannels(1);
+				continue;
+			}
+			else if (CHECK_ARG("--iop-lockstep-skew-holds-sif1"))
+			{
+				IopThread::SetLockstepSkewHoldChannels(2);
+				continue;
+			}
 			else if (CHECK_ARG_PARAM("--iop-idle-spin-us"))
 			{
 				const auto v = StringUtil::FromChars<u32>(argv[++i]);
@@ -1560,6 +1612,16 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 					return false;
 				}
 				IopThread::SetThreadedIdleSpinNs(v.value() * 1000u);
+				continue;
+			}
+			else if (CHECK_ARG("--frame-limiter"))
+			{
+				s_frame_limiter = true;
+				continue;
+			}
+			else if (CHECK_ARG("--iop-late-trace"))
+			{
+				IopThread::SetReplyTrace(true);
 				continue;
 			}
 			else if (CHECK_ARG_PARAM("--iop-spin-hint"))
@@ -1586,6 +1648,16 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				}
 				s_iop_stats_every = v.value();
 				continue;
+			}
+			else if (CHECK_ARG_PARAM("--ee-charge-extra-per1024"))
+			{
+#ifdef PCSX2_RECOMPILER_TESTS
+				R5900::Issue::g_testExtraPer1024 = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+				continue;
+#else
+				Console.Error("--ee-charge-extra-per1024 needs a build with the recompiler test hooks.");
+				return false;
+#endif
 			}
 			else if (CHECK_ARG_PARAM("--rec-fallback"))
 			{
@@ -1619,10 +1691,47 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				else if (r == "vk" || r == "vulkan")       s_renderer = GSRendererType::VK;
 				else if (r == "ogl" || r == "gl" || r == "opengl") s_renderer = GSRendererType::OGL;
 				else if (r == "sw" || r == "software")     s_renderer = GSRendererType::SW;
+				else if (r == "nullhw")                    s_renderer = GSRendererType::NullHW;
 				else
 				{
-					Console.Error("--renderer expects one of: null, vk, ogl, sw");
+					Console.Error("--renderer expects one of: null, nullhw, vk, ogl, sw");
 					return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG("--nodisc"))
+			{
+				s_no_disc = true;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--gamedb"))
+			{
+				std::string_view spec = StringUtil::StripWhitespace(std::string_view(argv[++i]));
+				std::string_view crc_text;
+				const size_t colon = spec.find(':');
+				if (colon != std::string_view::npos)
+				{
+					crc_text = spec.substr(colon + 1);
+					spec = spec.substr(0, colon);
+				}
+				if (spec.empty())
+				{
+					Console.Error("--gamedb expects <serial>[:<crc hex>], e.g. SLUS-21050:BEBF8793.");
+					return false;
+				}
+				s_gamedb_serial = StringUtil::toUpper(spec);
+				s_gamedb_crc = 0;
+				if (!crc_text.empty())
+				{
+					if (crc_text.starts_with("0x") || crc_text.starts_with("0X"))
+						crc_text.remove_prefix(2);
+					const std::optional<uint32_t> crc = StringUtil::FromChars<uint32_t>(crc_text, 16);
+					if (!crc.has_value())
+					{
+						Console.Error("--gamedb: the CRC after ':' must be hexadecimal, e.g. SLUS-21050:BEBF8793.");
+						return false;
+					}
+					s_gamedb_crc = crc.value();
 				}
 				continue;
 			}
@@ -1638,8 +1747,7 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 			}
 			else if (CHECK_ARG_PARAM("--reload-state-at"))
 			{
-				// Loads the --savestate again after frame N of a --liverun: a savestate load in the
-				// middle of a run, with everything it resets (the VU recompilers among them).
+				// A savestate load in the middle of a run resets everything, the VU recompilers among them.
 				const std::optional<u32> n = StringUtil::FromChars<u32>(std::string_view(argv[++i]), 10);
 				if (!n.has_value() || n.value() == 0)
 				{
@@ -1752,9 +1860,9 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 
 	if (s_savestate_path.empty())
 	{
-		// --dump-config only needs the disc mounted: GameDB keys off the serial,
-		// which is known right after Initialize. --mkstate can cold-boot the
-		// disc to CREATE the first state. Every other mode replays state.
+		// --dump-config can run without a state (it then dumps the boot-time config).
+		// --mkstate can cold-boot the disc to CREATE the first state. Every other mode
+		// replays state.
 		if (s_mode != RunMode::DumpConfig && s_mode != RunMode::MkState)
 		{
 			Console.Error("No savestate provided (use --savestate <file>).");
@@ -1802,6 +1910,31 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 		}
 	}
 
+	if (!s_gamedb_serial.empty() && !s_no_disc)
+	{
+		Console.Error("--gamedb needs --nodisc: with a disc, the disc names the game.");
+		return false;
+	}
+	if (s_no_disc)
+	{
+		if (!s_iso_path.empty())
+		{
+			Console.Error("--nodisc and --iso contradict each other: pass one.");
+			return false;
+		}
+		// The savestate's RAM holds the running game; it renders until its next disc read.
+		// GameDB fixes are keyed to the game's serial, which only a disc or --gamedb gives.
+		if (!s_gamedb_serial.empty() && !GameDatabase::findGame(s_gamedb_serial))
+		{
+			// A typo here would otherwise run silently without the fixes it was passed to get.
+			Console.ErrorFmt("--gamedb: serial '{}' is not in GameDB.", s_gamedb_serial);
+			return false;
+		}
+		params.source_type = CDVD_SourceType::NoDisc;
+		params.no_disc_serial = s_gamedb_serial;
+		params.no_disc_crc = s_gamedb_crc;
+		return true;
+	}
 	if (s_iso_path.empty())
 	{
 		Console.Error("No ISO provided (use --iso <file>); the savestate needs its disc mounted.");
@@ -1871,9 +2004,9 @@ void EERunner::SettingsOverride()
 	}
 	s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "vuThread", live_mtvu);
 
-	// vu-aot is on by default in the product. A run here starts with it off, as it did before, so the
-	// twin passes and the identity runs keep their meaning; `--set EmuCore/CPU/Recompiler/EnableVUAot=true`
-	// (applied after this pinning) turns it on. It also brings the VU program cache up (UseVUProgramCache).
+	// vu-aot is on by default in the product; the runner starts with it off so the twin passes and the identity
+	// runs stay comparable. `--set EmuCore/CPU/Recompiler/EnableVUAot=true` (applied after this pinning) turns it
+	// on, which also brings the VU program cache up (UseVUProgramCache).
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot", false);
 
 	// EERUNNER_EECYCLESKIP / EERUNNER_EECYCLERATE: apply the EE cycle
@@ -1997,7 +2130,7 @@ void EERunner::SettingsOverride()
 	s_settings_interface.SetIntValue("EmuCore/GS", "FramesToSkip", 0);
 
 	// Don't limit speed (also set on the VM via SetLimiterMode after init).
-	s_settings_interface.SetBoolValue("EmuCore/GS", "FrameLimitEnable", false);
+	s_settings_interface.SetBoolValue("EmuCore/GS", "FrameLimitEnable", s_frame_limiter);
 	s_settings_interface.SetIntValue("EmuCore/GS", "VsyncEnable", 0);
 
 	// Disable input sources; we drive nothing.
@@ -3444,9 +3577,6 @@ static int RunContinuousMemTrajectory()
 			VMManager::ApplySettings();
 		}
 		hashes.reserve(s_frames);
-		// Every pass gets the same rate script, so the interpreter and the JIT
-		// are compared under the same schedule rather than one of them silently
-		// running at the baseline.
 		EeRateDriver rate(fmt::format("contmem-{}{}", jit ? "jit" : "interp", ++pass_no));
 		for (uint32_t f = 0; f < s_frames && VMManager::GetState() != VMState::Shutdown; ++f)
 		{
@@ -4166,10 +4296,21 @@ static int RunMkState()
 // serialize the EFFECTIVE EmuConfig to an INI. The twindiff driver diffs the
 // two trees' dumps FIRST — config/GameDB drift (True Crime: guard-bit emulation
 // default-off at the time + three divergent GameIndex copies) explains a broken
-// game far more cheaply than any trace. Savestate optional: config keys off the disc
-// serial, known right after Initialize.
+// game far more cheaply than any trace. Savestate optional. GameDB fixes apply
+// only once the game's ELF is running (VMManager::HasBootedELF), so pass
+// --savestate to dump the config the game runs under; without one the dump
+// holds the boot-time config.
 static int RunDumpConfig()
 {
+	if (!s_savestate_path.empty())
+	{
+		Error error;
+		if (!VMManager::LoadState(s_savestate_path.c_str(), &error))
+		{
+			Console.ErrorFmt("dump-config: load failed: {}", error.GetDescription());
+			return EXIT_FAILURE;
+		}
+	}
 	INISettingsInterface ini(s_dumpcfg_path);
 	{
 		SettingsSaveWrapper wrap(ini);
@@ -5248,10 +5389,10 @@ static void ReportThreadPerfCounters()
 #endif
 
 #ifdef __linux__
-// The voluntary and involuntary context switches of the thread named `comm` (/proc/self/task/<tid>/status). A thread that
-// goes to sleep in the kernel makes a voluntary switch, so for the IOP thread this is the count of real sleeps (its parks
-// are mostly spins, WorkSema spins for SPIN_TIME_NS before it sleeps), and for the CPU thread, which must never sleep on the
-// emulation path, it is what proves it did not.
+// The voluntary and involuntary context switches of the thread named `comm` (/proc/self/task/<tid>/status). A voluntary
+// switch means the thread slept in the kernel: for the IOP thread that counts real sleeps (its parks are mostly spins,
+// WorkSema spins for SPIN_TIME_NS before it sleeps); for the CPU thread, which must never sleep on the emulation path,
+// it shows that it did not.
 static bool ReadContextSwitches(const char* comm, u64* voluntary, u64* involuntary)
 {
 	for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task"))
@@ -5284,8 +5425,8 @@ static bool ReadContextSwitches(const char* comm, u64* voluntary, u64* involunta
 
 // --iop-stress: the things a player does between frames, at random (a fixed seed repeats the sequence): turn the IOP thread
 // off and on and change its lag bound from inside the event test, save the state and load it, pause for a while (the IOP is
-// held and goes to sleep), reset the VM, press a hotkey. The IOP-thread design's section 11 lists these as the lifecycle
-// paths the deadlock analysis has to hold for.
+// held and goes to sleep), reset the VM, press a hotkey. These are the lifecycle paths the IOP thread has to stay
+// deadlock-free across.
 static struct StressCounts
 {
 	u32 switches = 0, lags = 0, saves = 0, loads = 0, load_failures = 0, pauses = 0, resets = 0, hotkeys = 0;
@@ -5380,11 +5521,64 @@ static void StressStep(u32 frame)
 	}
 }
 
+// The machine's state at the end of a liverun frame, for --frame-hashes. Each part is hashed on its own, so a
+// comparison of two runs says which part moved first. The EE cycle is printed as it is.
+static void WriteFrameHashes(std::FILE* out, u32 frame)
+{
+	// With MTVU the VU1 thread may still be running the frame's last program; VU1 memory is read once it is idle.
+	if (THREAD_VU1)
+		vu1Thread.WaitVU();
+	const u64 regs = ee_divtrace::FingerprintCpu();
+	const u64 ee_ram = ee_divtrace::HashMemory();
+	const u64 iop_ram = iopMem ? XXH3_64bits(iopMem->Main, Ps2MemSize::IopRam) : 0;
+	const u64 vu0 = XXH3_64bits_withSeed(VU0.Mem, VU0_MEMSIZE, XXH3_64bits(VU0.Micro, VU0_PROGSIZE));
+	const u64 vu1 = XXH3_64bits_withSeed(VU1.Mem, VU1_MEMSIZE, XXH3_64bits(VU1.Micro, VU1_PROGSIZE));
+	std::fprintf(out, "%u %llu %016llx %016llx %016llx %016llx %016llx\n", frame,
+		static_cast<unsigned long long>(cpuRegs.cycle), static_cast<unsigned long long>(regs),
+		static_cast<unsigned long long>(ee_ram), static_cast<unsigned long long>(iop_ram),
+		static_cast<unsigned long long>(vu0), static_cast<unsigned long long>(vu1));
+}
+
 static int RunLiveRun()
 {
 	Error error;
 	if (!ValidateEeRateScript())
 		return EXIT_FAILURE;
+
+	if (!s_pad_script_path.empty())
+	{
+		std::optional<std::string> text = FileSystem::ReadFileToString(s_pad_script_path.c_str());
+		std::vector<PadScript::Event> events;
+		std::string parse_error;
+		if (!text.has_value() || !PadScript::ParseScript(*text, &events, &parse_error))
+		{
+			Console.ErrorFmt("liverun: pad script '{}': {}", s_pad_script_path, text.has_value() ? parse_error : "cannot read it");
+			return EXIT_FAILURE;
+		}
+		Console.WriteLn(fmt::format("LIVERUN: pad script '{}', {} events, last at frame {}", s_pad_script_path, events.size(),
+			events.empty() ? 0 : events.back().frame));
+		PadScript::StartScript(std::move(events), true);
+	}
+	if (!s_pad_record_path.empty())
+	{
+		std::string record_error;
+		if (!PadScript::StartRecording(s_pad_record_path, 0, true, &record_error))
+		{
+			Console.ErrorFmt("liverun: {}", record_error);
+			return EXIT_FAILURE;
+		}
+	}
+	std::FILE* frame_hashes = nullptr;
+	if (!s_frame_hashes_path.empty())
+	{
+		frame_hashes = FileSystem::OpenCFile(s_frame_hashes_path.c_str(), "wb", &error);
+		if (!frame_hashes)
+		{
+			Console.ErrorFmt("liverun: --frame-hashes: {}", error.GetDescription());
+			return EXIT_FAILURE;
+		}
+		std::fprintf(frame_hashes, "# frame ee_cycle ee_regs ee_ram iop_ram vu0_mem vu1_mem\n");
+	}
 
 	if (!VMManager::LoadState(s_savestate_path.c_str(), &error))
 	{
@@ -5523,6 +5717,8 @@ static int RunLiveRun()
 		while ((s_churn_every || s_stress) && VMManager::GetState() == VMState::Running)
 			VMManager::Execute();
 		rate.AfterFrame(frame_timer.Elapsed());
+		if (frame_hashes)
+			WriteFrameHashes(frame_hashes, f + 1);
 		if (s_churn_every && ((f + 1) % s_churn_every) == 0)
 			s_churn_pending = true;
 		if (s_stress)
@@ -5642,6 +5838,12 @@ static int RunLiveRun()
 	}
 
 	s_liverun_done.store(true, std::memory_order_relaxed);
+	if (frame_hashes)
+		std::fclose(frame_hashes);
+	if (!s_pad_record_path.empty())
+		Console.WriteLn(fmt::format("LIVERUN: pad recording: {}", PadScript::StopRecording()));
+	if (!s_pad_script_path.empty())
+		Console.WriteLn(fmt::format("LIVERUN: pad script at the end: {}", PadScript::StatusJson()));
 	storm_stop.store(true, std::memory_order_relaxed);
 	if (stormthread.joinable())
 		stormthread.join();
@@ -5761,7 +5963,7 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 		{
 			// Run unlimited — the runner steps frame-by-frame and needs no
 			// wall-clock pacing.
-			VMManager::SetLimiterMode(LimiterModeType::Unlimited);
+			VMManager::SetLimiterMode(s_frame_limiter ? LimiterModeType::Nominal : LimiterModeType::Unlimited);
 			VMManager::SetState(VMState::Paused);
 
 			int code = EXIT_FAILURE;
@@ -5837,6 +6039,22 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 				Console.WriteLn(fmt::format("IOPTHREAD: mode={} handoffs={} parks={} wakes_sent={} slices={} items={} violations={} holds={}",
 					mode_names[static_cast<int>(IopThread::GetMode())], st.handoffs, st.parks, st.wakes_sent, st.slices,
 					st.items_applied, IopThread::ViolationCount(), st.hold_requests + st.hold_markers));
+				// How many of the EE's event tests were reached by a fast-forward (the guest idle), by kind.
+				if (IopThread::GetMode() != IopThreadMode::Off)
+					Console.WriteLn(fmt::format("IOPFF: ee_event_tests={} ff_wait_loop={} ff_timeout_loop={} ff_interpreter={}", st.ee_event_tests, st.ee_ff_wait_loop,
+						st.ee_ff_timeout_loop, st.ee_ff_interpreter));
+				// How late the EE took what the IOP produced (the SBUS interrupt, the SIF pumps the IOP started), and whether the EE was idle across it.
+				if (IopThread::GetMode() != IopThreadMode::Off)
+				{
+					for (const std::string& line : IopThread::FormatReplyStats(IopThread::g_thread.Replies().Stats()))
+						Console.WriteLn(line);
+					for (const std::string& line : IopThread::FormatReplyTrace(IopThread::g_thread.Replies().Trace()))
+						Console.WriteLn(line);
+				}
+				// Lockstep skew: EE-to-IOP items that did not fit the ring and went to the spill queue.
+				Console.WriteLn(fmt::format("E2ISPILL: items={} max_depth={}", IopThread::g_thread.E2ISpillTotal(), IopThread::g_thread.E2ISpillMax()));
+				if (IopThread::LockstepSkewHolds() && IopThread::g_thread.LockstepSkew() > 0)
+					Console.WriteLn(fmt::format("SKEWHOLDS: catchups={} catchup_cycles={}", IopThread::g_thread.LockstepCatchUps(), IopThread::g_thread.LockstepCatchUpCycles()));
 				if (s_mode == RunMode::LiveRun && s_stress)
 				{
 					Console.WriteLn(fmt::format("STRESS-SUMMARY: seed={} iop_thread_switches={} lag_changes={} saves={} loads={} (failed {}) pauses={} resets={} hotkeys={}",
@@ -5861,11 +6079,12 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 						"IOPSTATS-RAW: lag_spins={} lag_spin_iterations={} lag_stall_ns={} lag_spins_parked={} lag_parked_stall_ns={} emu_hold_requests={} emu_hold_stall_ns={} "
 						"hold_requests={} hold_markers={} sif_ee_pumps={} calls_posted={} calls_served={} i2e_drained={} slices={} items_applied={} parks={} wakes_sent={} wakes_dropped={} "
 						"holds_entered={} kicks_applied={} i2e_full_waits={} e2i_full_spins={} hold_sleeps={} lag_spins_idle={} lag_idle_stall_ns={} idle_waits={} idle_ns={} "
-						"sleep_barrier_membarrier={}",
+						"sleep_barrier_membarrier={} sif_deferred={} sif_deferred_applied={} near_waits={} near_wait_iterations={} near_wait_ns={}",
 						st.lag_spins, st.lag_spin_iterations, st.lag_stall_ns, st.lag_spins_parked, st.lag_parked_stall_ns, st.emu_hold_requests, st.emu_hold_stall_ns,
 						st.hold_requests, st.hold_markers, st.sif_ee_pumps, st.calls_posted, st.calls_served, st.i2e_drained, st.slices, st.items_applied, st.parks, st.wakes_sent,
 						st.wakes_dropped, st.holds_entered, st.kicks_applied, st.i2e_full_waits, st.e2i_full_spins, st.hold_sleeps, st.lag_spins_idle, st.lag_idle_stall_ns,
-						st.idle_waits, st.idle_ns, st.sleep_barrier_membarrier));
+						st.idle_waits, st.idle_ns, st.sleep_barrier_membarrier, st.sif_deferred, st.sif_deferred_applied, st.near_waits, st.near_wait_iterations,
+						st.near_wait_ns));
 #ifdef __linux__
 					u64 iop_vol = 0, iop_invol = 0, ee_vol = 0, ee_invol = 0;
 					const bool have_iop = ReadContextSwitches("IOP", &iop_vol, &iop_invol);

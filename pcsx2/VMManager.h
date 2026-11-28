@@ -20,6 +20,7 @@ enum class CDVD_SourceType : uint8_t;
 namespace IopThread
 {
 	struct PrimeLoad;
+	struct HostCpuInfo;
 }
 
 namespace Threading
@@ -46,6 +47,13 @@ struct VMBootParameters
 	std::optional<s32> state_index;
 	std::optional<CDVD_SourceType> source_type;
 
+	/// For a boot with the tray empty (source_type NoDisc) that loads a savestate of a game whose disc is
+	/// not at hand: the serial and disc CRC to run the game under. GameDB fixes, the game's settings file
+	/// and the patches all key off them, as they would off the disc. The savestate supplies the ELF CRC.
+	/// An empty serial leaves the BIOS's own, which is what a boot with no disc normally runs under.
+	std::string no_disc_serial;
+	u32 no_disc_crc = 0;
+
 	std::optional<bool> fast_boot;
 	std::optional<bool> fullscreen;
 	std::optional<bool> start_turbo;
@@ -69,7 +77,12 @@ enum class VMBootResult
 	/// The boot failed because the user needs to be prompted to disable
 	/// hardcore mode. If the user agrees, VMManager::Initialize should be
 	/// called again with disable_achievements_hardcore_mode set to true.
-	PromptDisableHardcoreMode
+	PromptDisableHardcoreMode,
+	/// As StartupFailure: no BIOS is configured, or the configured one is
+	/// gone, and the BIOS folder has none to use instead.
+	BIOSNotFound,
+	/// As StartupFailure: the BIOS file was found but cannot be used.
+	BIOSNotUsable,
 };
 
 /// Callback used to restart the VM boot process after the user has consented
@@ -273,7 +286,6 @@ namespace VMManager
 	/// Runs the virtual machine for the specified number of video frames, and then automatically pauses.
 	void FrameAdvance(u32 num_frames = 1);
 
-	/// Returns true while a frame-advance request still has frames left to run.
 	bool IsFrameAdvancing();
 
 	/// Changes the disc in the virtual CD/DVD drive. Passing an empty will remove any current disc.
@@ -346,6 +358,30 @@ namespace VMManager
 	{
 		/// Checks settings version. Call once on startup. If it returns false, you should prompt the user to reset.
 		bool CheckSettingsVersion();
+
+		/// Moves a settings file that was written before a default changed to the new default, once. Call on startup,
+		/// after the file has been loaded or defaulted and CheckSettingsVersion() has passed. A file made by
+		/// SetDefaultSettings() is already marked and is left alone. Returns true when it changed the file, which
+		/// includes marking it, so the caller saves it; false when this file was moved before.
+		///
+		/// What it moves, each with a mark of its own in [UI] so one can run without the other:
+		///  - iopThreadLag = 24576, the old default, becomes IopThread::kDefaultSettingLag. A file made while that was
+		///    the default holds it, and a game the game database turns the IOP thread on for runs with the global lag,
+		///    so a stale 24576 would keep costing it. A key the file does not have is not created, since a missing key
+		///    already loads as the new default, and any other lag stays as it is.
+		///  - on a host where the IOP thread now starts on (IopThread::DefaultOnForHost: two or three fast cores, and
+		///    ResolveMode can run it), iopThread = false, or no iopThread key at all, becomes true. The setting was off
+		///    by default before, so both are the stored default. A host with four or more fast cores, or one that cannot
+		///    run the thread, keeps what the file says.
+		/// After a mark is set the user's own choice for that setting stays, turning the thread off again included.
+		///
+		/// This is for frontends that keep the settings in an ini file (Qt, the SDL handheld frontend). The Android app
+		/// keeps its own copy of the settings and moves it itself (ConfigStore.migrateIopThreadLag and
+		/// migrateIopThreadNarrowTier).
+		bool MigrateSettings(SettingsInterface& bsi);
+
+		/// The same for a host the caller describes, so a test can say which device it is.
+		bool MigrateSettings(SettingsInterface& bsi, const IopThread::HostCpuInfo& host);
 
 		/// Loads early settings. Call once on startup.
 		void LoadStartupSettings();
@@ -441,7 +477,7 @@ namespace VMManager
 		/// there is no source for it on this platform (everything but Linux and Android).
 		u64 GetPerformanceCoreMask();
 
-		/// How many of them there are. The IOP thread's ResolveMode wants it (design 10.2).
+		/// How many of them there are.
 		u32 GetPerformanceCoreCount();
 
 		/// Whether this host can run the GS back thread beside the EE, VU1 and GS front threads: at least four performance-tier
@@ -456,7 +492,6 @@ namespace VMManager
 
 		const std::string& GetELFOverride();
 		bool IsExecutionInterrupted();
-		/// True while FrameAdvance() has frames left to run.
 		bool IsFrameAdvancing();
 		/// GetState() without the acquire, for the EE event test, which puts an acquire fence after it where it
 		/// relies on the value (see _cpuEventTest_Shared).

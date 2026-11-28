@@ -2,11 +2,11 @@
 
 import unittest
 
-from ios_source import SWIFT, block, read, without_comments
+from ios_source import block, read, swift, without_comments
 
 
-APPEARANCE = SWIFT / "Models/SettingsStore+Appearance.swift"
-DYNAMIC = SWIFT / "Views/Background/Dynamic/DynamicBackgroundPresentation.swift"
+APPEARANCE = swift("SettingsStore+Appearance.swift")
+DYNAMIC = swift("DynamicBackgroundAppearanceSections.swift")
 
 
 class NoJITThemeRespectsTheUpgrader(unittest.TestCase):
@@ -21,10 +21,11 @@ class NoJITThemeRespectsTheUpgrader(unittest.TestCase):
 
     def test_the_toggle_marks_ownership(self):
         dynamic = without_comments(read(DYNAMIC))
-        self.assertNotIn("$settings.dynamicBackgroundsEnabled", dynamic,
-                         "Use Dynamic Background binds straight to the setting again")
+        for direct in ("$settings.dynamicBackgroundsEnabled",
+                       "Bindable(settings.appearance).dynamicBackgroundsEnabled"):
+            self.assertNotIn(direct, dynamic, "Use Dynamic Background binds straight to the setting again")
         toggle = dynamic[dynamic.index("Toggle(isOn: Binding("):]
-        self.assertRegex(toggle[:400], r"beginCustomThemeEditing\(\)\s+settings\.dynamicBackgroundsEnabled",
+        self.assertRegex(toggle[:400], r"beginCustomThemeEditing\(\)\s+settings\.appearance\.dynamicBackgroundsEnabled",
                          "the toggle does not mark the appearance before it changes")
 
 

@@ -218,6 +218,8 @@ namespace vuaot::ir
 		RGet,        // RGET/RNEXT vector result: args r
 		AccClamp,    // clamp modes 2/3: MADD clamps microVU's cached ACC in place; mask = lanes clamped; args acc[4]
 		IConst,      // link address of BAL/JALR: imm
+		Link,        // the same, as it is where code is shared between copies of a routine: imm = the branch's
+		             // distance from the chunk's root in pairs; the value is ((root + imm) & 0x7FF) + 2
 		Kick,        // XGKICK transfer: args mem, addr -> Mem
 		// control
 		Cond,        // IBxx condition: sub = LOp; args a[, b]
@@ -295,7 +297,6 @@ namespace vuaot::ir
 		int statusHead = -1;
 		int statusHeadOut = -1;
 
-		// construction statistics
 		u32 phisCreated = 0;
 		u32 phisRemovedTrivial = 0;
 		u32 phisRemovedScc = 0;
@@ -325,18 +326,22 @@ namespace vuaot::ir
 		// Clamp modes 2/3 (CHECK_VU_EXTRA_OVERFLOW / CHECK_VU_SIGN_OVERFLOW).
 		bool clampExtra = false;
 		bool clampSign = false;
-		// The exactness contract's relaxation 3 (flag hack on, no program reads a sticky STATUS
-		// bit): a STATUS update does not carry the sticky byte of the instance before it, so it
-		// depends on that instance only through the bits a divide or FSSET put there (bits 18 and
-		// up), which it takes from the last instance that wrote them; the updates in between are
-		// then dead unless somebody reads them. A sticky-only update adds nothing.
+		// With the flag hack on and no program reading a sticky STATUS bit, a STATUS
+		// update does not carry the sticky byte of the instance before it. It then
+		// depends on that instance only through the bits a divide or FSSET put there
+		// (bits 18 and up), taken from the last instance that wrote them; the updates
+		// in between are dead unless read. A sticky-only update adds nothing.
 		bool dropSticky = false;
+		// VU1 code shared between copies of a routine: a BAL/JALR link value is a Link, measured
+		// from this root (a pair index). Off: an IConst.
+		bool rootRelative = false;
+		u32 rootPair = 0;
 	};
 
-	// One microVU block alone, for milestone 2's per-block lowering: incoming
-	// state comes from microVU's block-boundary homes (LiveIn in the entry
-	// block), the body ends in a Leave that hands every variable's final value
-	// back, and microVU's own framing does the cycle test, links and ends.
+	// One microVU block alone, for per-block lowering: incoming state comes from
+	// microVU's block-boundary homes (LiveIn in the entry block), the body ends
+	// in a Leave that hands every variable's final value back, and microVU's own
+	// framing does the cycle test, links and ends.
 	Function BuildNodeLocal(const BlockResult& block, const BuildOptions& opts);
 	// The same, borrowing `block` for the build instead of copying it (it is
 	// handed back unchanged).

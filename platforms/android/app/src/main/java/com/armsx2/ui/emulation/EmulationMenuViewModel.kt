@@ -27,7 +27,6 @@ data class EmulationMenuUiState(
     val tab: EmulationMenuTab = EmulationMenuTab.Session,
     val saveSlot: Int = 0,
     val settings: Settings = Settings(),
-    val touchControlsVisible: Boolean = true,
     val rumbleEnabled: Boolean = true,
     val multitapEnabled: Boolean = false,
     val hardcore: Boolean = false,
@@ -77,7 +76,6 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
             tab = initialTab ?: state.value.tab,
             saveSlot = MainActivityRuntime.currentSaveSlot.value,
             settings = settings,
-            touchControlsVisible = com.armsx2.ui.touch.TouchControls.visible.value,
             rumbleEnabled = ControllerMappings.rumbleEnabled(),
             multitapEnabled = ControllerMappings.multitapEnabled(),
             hardcore = runCatching { NativeApp.isHardcoreMode() }.getOrDefault(false),
@@ -265,12 +263,6 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
         InGameOverlay.editTouchLayout()
     }
 
-    fun toggleTouchControls() {
-        val enabled = !state.value.touchControlsVisible
-        com.armsx2.ui.touch.TouchControls.visible.value = enabled
-        state.value = state.value.copy(touchControlsVisible = enabled)
-    }
-
     // Hardcore toggle is confirmed (both directions): enabling restarts the game and
     // disables save states/cheats; disabling drops to casual so unlocks stop counting.
     fun requestToggleHardcore() {
@@ -358,7 +350,11 @@ object EmulationMenuInputController {
         // Left by the pad inside a pane: back in it, on the control it had. The pane composes a frame after
         // this, so the control is picked as it registers (unless the pad has moved by then).
         val id = place?.controlId
-        if (place != null && place.inContent && id != null && place.tab == viewModel.state.value.tab) {
+        // Only while the pad is in use: after a touch the tab reopens at its own scroll, and selecting
+        // the control would scroll the page back to it.
+        if (place != null && place.inContent && id != null && place.tab == viewModel.state.value.tab &&
+            com.armsx2.ui.common.PadInput.active.value
+        ) {
             inContent.value = true
             nav.clearSelection()
             if (!nav.selectById(id)) nav.focusWhenRegistered(null, id)
@@ -400,6 +396,11 @@ object EmulationMenuInputController {
     }
 
     fun move(dx: Int, dy: Int): Boolean {
+        // A row picked up in the first tab's arrange view: up and down carry it.
+        if (overlayDismiss == null && SessionOrder.lifted != null) {
+            if (dy != 0) SessionOrder.step(if (dy < 0) -1 else 1)
+            return true
+        }
         // A panel is over the menu: everything is registry nav, there is no tab column to walk.
         if (overlayDismiss != null) {
             when {
@@ -449,6 +450,7 @@ object EmulationMenuInputController {
         // you cannot see is worse than doing nothing.
         if (overlayDismiss != null) return true
         val viewModel = owner ?: return false
+        SessionOrder.finishArranging()
         if (inContent.value) exitContent()
         viewModel.cycleTab(delta)
         return true
@@ -466,6 +468,11 @@ object EmulationMenuInputController {
     fun back(): Boolean {
         // Back closes the panel, not the menu behind it.
         overlayDismiss?.let { dismiss -> dismiss(); return true }
+        // In the arrange view, B puts a picked-up row back, and otherwise leaves the view.
+        if (SessionOrder.arranging) {
+            if (SessionOrder.lifted != null) SessionOrder.putBack() else SessionOrder.finishArranging()
+            return true
+        }
         if (inContent.value) { exitContent(); return true }
         owner?.resume() ?: return false
         return true

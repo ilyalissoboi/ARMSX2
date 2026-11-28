@@ -142,7 +142,6 @@ namespace GSRunner
 	static void DumpStats();
 	static bool ReportHashMemoVerify();
 	static bool ReportBlockHashVerify();
-	static void ReportUnionRetire();
 
 	static bool CreatePlatformWindow();
 	static void DestroyPlatformWindow();
@@ -177,11 +176,11 @@ static u64 s_gs_pin_mask = 0;
 static std::string s_gs_pin_effective("none");
 static const char* s_gs_pin_source = "none";
 
-// -gsbackpin. Where the GS back thread (GS multi-threading) runs. Without the flag it is
-// placed by VMManager exactly as the app places it -- next to the MTGS thread -- and
-// re-derived next to the -gspin set when -gspin moves the MTGS thread. "any" restores the
-// old unplaced behaviour (every processor), for A/B runs. s_gs_back_pin_applied is what
-// the stats JSON records: "vmmanager", "near-gspin", "any", or the CPU list given.
+// -gsbackpin. Where the GS back thread (GS multi-threading) runs. Without the flag VMManager
+// places it as the app does, next to the MTGS thread, and re-derives that placement next to
+// the -gspin set when -gspin moves the MTGS thread. "any" leaves it unplaced (every
+// processor), for A/B runs. s_gs_back_pin_applied is what the stats JSON records:
+// "vmmanager", "near-gspin", "any", or the CPU list given.
 static std::string s_gs_back_pin_request;
 static u64 s_gs_back_pin_mask = 0;
 static std::string s_gs_back_pin_applied("vmmanager");
@@ -477,6 +476,7 @@ static u64 s_total_sprite_edge_clamp_draws = 0;
 static double s_last_sw_palette_block_copies = 0;
 static u64 s_total_sw_palette_block_copies = 0;
 static bool s_vm_hash = false;
+static bool s_vm_hash_flush = false;
 static bool s_verify_hash_memo = false;
 static bool s_verify_block_hash = false;
 
@@ -777,6 +777,10 @@ void Host::BeginPresentFrame()
 	// anything reads it), so a change that must leave local memory alone is checked on this too.
 	if (s_vm_hash && g_gs_renderer)
 	{
+		// Every target written back first, so the hash is of local memory as a reader would find it, whichever
+		// targets hold what (a draw may keep words on the GPU that local memory gets only when they are read).
+		if (s_vm_hash_flush)
+			g_gs_renderer->ReadbackTextureCache();
 		const u64 hash = GSXXH3_64bits(g_gs_renderer->m_mem.m_vm8, GSLocalMemory::m_vmsize);
 		Console.WriteLn(fmt::format("GS local memory hash: loop {} frame {} {:016x}", s_loop_number, s_dump_frame_number, hash));
 	}
@@ -1196,10 +1200,11 @@ static void PrintCommandLineHelp(const char* progname)
 						 "Turnip before Mesa 26.2 does, so destination-alpha tests take the no-stencil choices.\n");
 	std::fprintf(stderr, "  -alpha-bit-logic-op: Vulkan only. Set and clear alpha bit 7 (FBMSK 0x7FFFFFFF draws) with a "
 						 "logic op on any device with the logicOp feature, not only where a target read waits per draw.\n");
+	std::fprintf(stderr, "  -date-copy-with-ad-blend: Where alpha-bit marks take the logic op, let a destination-alpha "
+						 "draw that blends with destination alpha share the stencil copy, as before that was refused. "
+						 "Such a draw then takes RT alpha correction, a full-target conversion each way.\n");
 	std::fprintf(stderr, "  -vertex-ring-kib <n>: Vulkan only. Start the vertex ring at n KiB instead of the shipped "
 						 "size; it still grows on demand to its cap.\n");
-	std::fprintf(stderr, "  -readback-kick-passes <n>: Vulkan only. In a frame near a readback, submit at a render-pass "
-						 "boundary only once n passes are unsubmitted (default 8).\n");
 	std::fprintf(stderr, "  -vertex-ring-no-grow: Vulkan only. The vertex ring keeps its starting size and waits for "
 						 "the GPU when full.\n");
 	std::fprintf(stderr, "  -texture-ring-no-grow: Vulkan only. The texture upload ring keeps its starting size and "
@@ -1265,6 +1270,7 @@ static void PrintCommandLineHelp(const char* progname)
 						 "packets, so the two arms compare word for word.\n");
 	std::fprintf(stderr, "  -ladder-out <path>: Where to write the ladder rungs. Only used if -ladder is used.\n");
 	std::fprintf(stderr, "  -vmhash: Log a hash of GS local memory at every presented frame.\n");
+	std::fprintf(stderr, "  -vmhash-flush: -vmhash, with every texture cache target read back into local memory first.\n");
 	std::fprintf(stderr, "  -verify-hash-memo: Check the hardware renderer's memo of texture hashes and the write stamps "
 						 "it relies on. Every memo hit also hashes the texture afresh and compares, and at every frame "
 						 "boundary each page of local memory is hashed to find stores that were not marked. Prints one "
@@ -1274,9 +1280,6 @@ static void PrintCommandLineHelp(const char* progname)
 						 "with the cached hash, is keyed again without the cache, and the two keys must agree on which "
 						 "windows are one. Prints one BLOCK-HASH-VERIFY line at exit and exits non-zero on a stale block "
 						 "hash or a disagreement. Slow: the memo of texture hashes is not used.\n");
-	std::fprintf(stderr, "  -union-retire on|off: Retire a render target or depth target when its dirty rectangles together "
-						 "cover its valid area (on, the default), or only when one rectangle does (off). Pixels are the "
-						 "same either way; off is the same-binary control of an A/B.\n");
 	std::fprintf(stderr, "  -block-hash-cache on|off: Key paletted windows through the per-block hash cache (on, the default) "
 						 "or by one hash of their raw blocks with no cache (off). Pixels and hash cache hits are the same "
 						 "either way; off is for checking a suspect title without a rebuild.\n");
@@ -1316,6 +1319,9 @@ static void PrintCommandLineHelp(const char* progname)
 						 "-- only when it is stated changes, and that is byte-identical. Measurement instrument only: "
 						 "on Turnip the create flag puts the driver's serialising primitive mode on every pipeline in "
 						 "a latched pass and costs up to 2.8x (wrc3@1x, SD865: 51.8 ms against 18.5). Vulkan only.\n");
+	std::fprintf(stderr, "  -runs <on|off>: The Vulkan run program (GSRunEmitterVK.h), on by default where the device has its "
+						 "features. off draws every draw on the classic path: the baseline of the machine's A/Bs and "
+						 "picture checks. Development switch, not a setting.\n");
 	std::fprintf(stderr, "  -no-provoking-vertex: Run as a device without VK_EXT_provoking_vertex, the way Qualcomm's "
 						 "stock Adreno driver does. Pipelines use the first-vertex default, so the provoking-first "
 						 "paths (software flat-shading fixup, expanded-line vertex shader) run on a device that has "
@@ -1323,6 +1329,9 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  -no-dual-source: Run as a device without dualSrcBlend, the way Arm's stock Mali driver "
 						 "does. GSRendererHW blends every SRC1 equation in the shader rather than through the second "
 						 "fragment output, so a device that has dual-source blending runs the fallback. Vulkan only.\n");
+	std::fprintf(stderr, "  -panvk-bifrost: Run as Mesa's PanVK on a Bifrost Mali: render passes opened over their draws, "
+						 "depth without stencil until a draw needs it, DATE without depth reading the target. For "
+						 "checking that driver's paths on another device. Vulkan only.\n");
 	std::fprintf(stderr, "  -accblend <0-5>: Force accurate blending unit (0=Minimum, 1=Basic, 2=Medium, 3=High, 4=Full, 5=Maximum). "
 						 "Overrides the game/global default; use to exercise the SW-blend / fb-fetch (ROV) path headlessly.\n");
 	std::fprintf(stderr, "  --: Signals that no more arguments will follow and the remaining\n"
@@ -1646,7 +1655,7 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				const std::optional<int> parsed = ParseNumericArg<int>("-backthread", mode_arg);
 				if (!parsed.has_value())
 					return false;
-				// 3 was the pipelined mode's number when the setting had four modes; older scripts pass it.
+				// 3 is a legacy value (the old pipelined mode); older scripts still pass it.
 				const int mode = parsed.value();
 				if (mode != 0 && mode != 1 && mode != 3)
 				{
@@ -1794,6 +1803,12 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				s_vm_hash = true;
 				continue;
 			}
+			else if (CHECK_ARG("-vmhash-flush"))
+			{
+				s_vm_hash = true;
+				s_vm_hash_flush = true;
+				continue;
+			}
 			else if (CHECK_ARG("-verify-hash-memo"))
 			{
 				s_verify_hash_memo = true;
@@ -1804,20 +1819,6 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 			{
 				s_verify_block_hash = true;
 				GSTextureCache::SetBlockHashVerify(true);
-				continue;
-			}
-			else if (CHECK_ARG_PARAM("-union-retire"))
-			{
-				const char* const value = argv[++i];
-				if (!std::strcmp(value, "off"))
-					GSTextureCache::SetUnionRetire(false);
-				else if (!std::strcmp(value, "on"))
-					GSTextureCache::SetUnionRetire(true);
-				else
-				{
-					ArgError("-union-retire: expected on or off, got '{}'.", value);
-					return false;
-				}
 				continue;
 			}
 			else if (CHECK_ARG_PARAM("-block-hash-cache"))
@@ -2020,6 +2021,14 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				Console.WriteLn("Forcing the alpha-bit logic op on (Vulkan, where logicOp exists)");
 				continue;
 			}
+			else if (CHECK_ARG("-date-copy-with-ad-blend"))
+			{
+				// Not a setting: the refusal it lifts is a cost fact about one road. This restores
+				// the earlier rule so the two can be priced on one binary.
+				g_gs_measurement_overrides.date_copy_with_dst_alpha_blend = true;
+				Console.WriteLn("Letting destination-alpha draws that blend with destination alpha share the stencil copy");
+				continue;
+			}
 			else if (CHECK_ARG("-no-provoking-vertex"))
 			{
 				// Not a setting: whether a device has a usable provoking-last mode is a driver fact
@@ -2038,6 +2047,24 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				Console.WriteLn("Forcing dual-source blending off (Vulkan, as a device without dualSrcBlend)");
 				continue;
 			}
+			else if (CHECK_ARG("-panvk-bifrost"))
+			{
+				// Not a setting: the driver decides. This puts PanVK-on-Bifrost's paths on another device.
+				g_gs_measurement_overrides.panvk_bifrost = true;
+				Console.WriteLn("Forcing the PanVK Bifrost paths on (Vulkan)");
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("-runs"))
+			{
+				const char* arg = argv[++i];
+				if (std::strcmp(arg, "on") != 0 && std::strcmp(arg, "off") != 0)
+				{
+					ArgError("-runs: expected on or off.");
+					return false;
+				}
+				g_gs_measurement_overrides.runs_off = std::strcmp(arg, "off") == 0;
+				continue;
+			}
 			else if (CHECK_ARG_PARAM("-vertex-ring-kib"))
 			{
 				const std::optional<u32> kib = ParseNumericArg<u32>("-vertex-ring-kib", argv[++i]);
@@ -2051,27 +2078,16 @@ bool GSRunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				g_gs_measurement_overrides.vertex_ring_start_kib = kib.value();
 				continue;
 			}
-			else if (CHECK_ARG_PARAM("-readback-kick-passes"))
-			{
-				const std::optional<u32> passes = ParseNumericArg<u32>("-readback-kick-passes", argv[++i]);
-				if (!passes.has_value() || passes.value() == 0)
-				{
-					ArgError("-readback-kick-passes: expected a pass count above zero.");
-					return false;
-				}
-				// Not a setting: what a submit costs is a property of the driver, priced per device.
-				g_gs_measurement_overrides.readback_kick_passes = passes.value();
-				continue;
-			}
 			else if (CHECK_ARG("-texture-ring-no-grow"))
 			{
-				// Not a setting: the texture ring as it was before it could grow, for an A/B on one binary.
+				// Not a setting: a texture ring that keeps its starting size, for an A/B on one binary.
 				g_gs_measurement_overrides.texture_ring_no_growth = true;
 				continue;
 			}
 			else if (CHECK_ARG("-stream-rings-cached"))
 			{
-				// Not a setting: which road wins is measured per device and recorded in the driver database.
+				// Not a setting: whether cached stream-ring memory pays is measured per device and recorded in
+				// the driver database (DriverWorkaround::PreferCachedStreamRingMemory).
 				g_gs_measurement_overrides.stream_rings_cached = true;
 				continue;
 			}
@@ -2572,12 +2588,6 @@ static void WriteStatsJson(const std::string& path)
 	std::fprintf(fp.get(), "    \"native_texel_grid_draws\": %" PRIu64 ",\n", s_total_native_texel_grid_draws);
 	std::fprintf(fp.get(), "    \"sprite_edge_clamp_draws\": %" PRIu64 ",\n", s_total_sprite_edge_clamp_draws);
 	std::fprintf(fp.get(), "    \"sw_palette_block_copies\": %" PRIu64 ",\n", s_total_sw_palette_block_copies);
-	{
-		// Render and depth targets retired because their dirty rectangles together cover them.
-		const GSTextureCache::UnionRetireStats ur = GSTextureCache::GetUnionRetireStats();
-		std::fprintf(fp.get(), "    \"union_retire\": {\"on\": %s, \"tests\": %" PRIu64 ", \"sweeps\": %" PRIu64 ", \"retired\": %" PRIu64 "},\n",
-			GSTextureCache::GetUnionRetire() ? "true" : "false", ur.tests, ur.sweeps, ur.retired);
-	}
 	std::fprintf(fp.get(), "    \"gpu_blocking_waits\": %s,\n", j_u64(s_total_gpu_blocking_waits).c_str());
 	std::fprintf(fp.get(), "    \"gs_cpu_ms\": %.3f,\n    \"gs_cpu_us_per_draw\": %.3f,\n    \"gs_cpu_us_per_draw_call\": %.3f,\n",
 		gs_cpu_ms_total, gs_cpu_us_per_draw, gs_cpu_us_per_draw_call);
@@ -2686,16 +2696,6 @@ bool GSRunner::ReportHashMemoVerify()
 	Console.WriteLn(line);
 	std::fprintf(stderr, "%s\n", line.c_str());
 	return report.mismatches == 0 && report.missed_writers == 0;
-}
-
-// The union-retire counters of the run: one UNION-RETIRE line.
-void GSRunner::ReportUnionRetire()
-{
-	const GSTextureCache::UnionRetireStats ur = GSTextureCache::GetUnionRetireStats();
-	const std::string line = fmt::format("UNION-RETIRE on={} tests={} sweeps={} retired={}", GSTextureCache::GetUnionRetire() ? 1 : 0,
-		ur.tests, ur.sweeps, ur.retired);
-	Console.WriteLn(line);
-	std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 // Prints what -verify-block-hash found. False if a cached block hash was stale, which is a store into local
@@ -3039,7 +3039,7 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 			// the GS thread itself, to whichever processor its frequency sort ranked next.
 			// Moving this call any earlier means that pin quietly overwrites -gspin, and
 			// the only visible symptom would be that the flag stops doing anything.
-			// A hand placement (-gspin, -gsbackpin) is the experiment; the prime-core arbiter must not move it.
+			// A hand placement (-gspin, -gsbackpin) must not be moved by VMManager's automatic prime-core placement.
 			if (!s_gs_pin_request.empty() || !s_gs_back_pin_request.empty())
 				VMManager::Internal::DisablePrimeCorePlacement();
 			ApplyGSThreadPin();
@@ -3082,7 +3082,6 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 			GSRunner::DumpStats();
 			const bool memo_verify_ok = GSRunner::ReportHashMemoVerify();
 			const bool block_hash_verify_ok = GSRunner::ReportBlockHashVerify();
-			GSRunner::ReportUnionRetire();
 			ret->store((ladder_ok && memo_verify_ok && block_hash_verify_ok) ? EXIT_SUCCESS : EXIT_FAILURE);
 		}
 	}

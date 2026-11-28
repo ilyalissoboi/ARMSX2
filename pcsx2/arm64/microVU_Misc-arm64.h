@@ -142,7 +142,6 @@ struct mVU_Globals
 	// mVU_CLIP's UZP1 leaves them: the four +component lanes then the four
 	// -component ones, w weightless in both. Appended for the reason above.
 	u16 clipWeights[8] = {1, 4, 16, 0, 2, 8, 32, 0};
-	// Appended for the reason above — see mVU_SSLaneWeights.
 	mVU_SSLaneWeights ssLaneWeights = mVUmakeSSLaneWeights();
 #undef __four
 };
@@ -353,7 +352,6 @@ struct mVUmemRef
 	int64_t disp;
 	a64::Register index = a64::NoReg;
 
-	// The operand for the access `off` bytes in.
 	a64::MemOperand at(int64_t off = 0) const
 	{
 		if (index.IsValid())
@@ -492,9 +490,12 @@ typedef Fntype_mVUrecInst* Fnptr_mVUrecInst;
 #define isBadOrEvil  (mVUlow.badBranch || mVUlow.evilBranch)
 #define isConditional (mVUlow.branch > 2 && mVUlow.branch < 9)
 #define xPC          ((iPC / 2) * 8)
-#define curI         ((u32*)mVU.regs().Micro)[iPC]
-#define setCode()    { mVU.code = curI; }
-#define bSaveAddr    (((xPC + 16) & (mVU.microMemSize-8)) / 8)
+// The micro-memory word at iPC. curI is a read the compiler acts on, and is
+// noted as one (mVUreadWord); rawI only fetches the word, as moving iPC does.
+#define curI         (*mVUreadWord(mVU, iPC))
+#define rawI         ((u32*)mVU.regs().Micro)[iPC]
+#define setCode()    { mVU.code = rawI; }
+#define bSaveAddr    ((xPC + 16) / 8) // the BAL/JALR link: not wrapped at the top of micro memory
 #define shufflePQ    (((mVU.p) ? 0xb0 : 0xe0) | ((mVU.q) ? 0x01 : 0x04))
 #define Rmem         &mVU.regs().VI[REG_R].UL
 #define aWrap(x, m)  ((x > m) ? 0 : x)
@@ -509,7 +510,7 @@ typedef Fntype_mVUrecInst* Fnptr_mVUrecInst;
 			mVUblocks[addr] = new microBlockManager(); \
 	}
 
-#define incPC(x)  { iPC = ((iPC + (x)) & mVU.progMemMask); mVU.code = curI; }
+#define incPC(x)  { iPC = ((iPC + (x)) & mVU.progMemMask); mVU.code = rawI; }
 #define incPC2(x) { iPC = ((iPC + (x)) & mVU.progMemMask); }
 
 // Flag Info

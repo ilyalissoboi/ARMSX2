@@ -432,7 +432,7 @@ namespace GSReplayPayload
 
 		// ⚠️ The size check above is necessary and not sufficient: it constrains the
 		// total, and two wrong splits of that total add up just as well as the right
-		// one. This session shipped exactly that mistake -- eight bytes late from
+		// one. An earlier version made exactly that mistake -- eight bytes late from
 		// treating two 32-bit vertex latches as registers -- and the size still
 		// matched. So check a field whose legal values are known. `write` is a bool;
 		// anything but 0 or 1 means the offsets are wrong, whatever the total says.
@@ -824,11 +824,9 @@ namespace GSReplayPayload
 
 			// Checkpoints placed after one named packet, each reading its own region.
 			// Same boundary rule as a ladder rung: only where the GIF has closed every
-			// path it opened, deferred to the next such boundary otherwise, and named
-			// by the packet it actually follows so the arms join on a real index. A
-			// deferred one keeps its identity, because the question is "what did this
-			// draw leave behind" and moving it to the next quiescent boundary is the
-			// only honest way to read that.
+			// path it opened, otherwise deferred to the next such boundary. Each is
+			// named by the packet it actually follows so the arms join on a real index,
+			// and a deferred one keeps its own tag and region instead of being dropped.
 			for (size_t ai = 0; ai < opts.at.size(); ai++)
 			{
 				const bool due = (this_packet == opts.at[ai].packet);

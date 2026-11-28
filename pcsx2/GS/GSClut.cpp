@@ -117,6 +117,18 @@ void GSClut::Reset()
 	m_write.dirty = 1;
 	m_read = {};
 	m_read.dirty = true;
+	m_read_serial++;
+}
+
+void GSClut::ReleaseGPUTextures()
+{
+	g_gs_device->Recycle(m_gpu_clut4);
+	g_gs_device->Recycle(m_gpu_clut8);
+	m_gpu_clut4 = nullptr;
+	m_gpu_clut8 = nullptr;
+	m_current_gpu_clut = nullptr;
+	m_last_gpu_clut = nullptr;
+	m_gpu_clut_dirty = true;
 }
 
 bool GSClut::InvalidateRange(u32 start_block, u32 end_block, bool is_draw)
@@ -354,6 +366,7 @@ void GSClut::Read32(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA)
 		m_read.TEXA = TEXA;
 		m_read.dirty = false;
 		m_read.adirty = true;
+		m_read_serial++;
 
 		u16* clut = m_clut;
 
@@ -489,6 +502,21 @@ void GSClut::GetAlphaMinMax32(int& amin_out, int& amax_out)
 		}
 		else
 		{
+#if defined(ARCH_ARM64)
+			// LD4 splits the entries' bytes into four vectors; the fourth holds the alphas of 16 entries.
+			const u8* bytes = reinterpret_cast<const u8*>(m_buff32);
+			const int count = (GSLocalMemory::m_psm[m_read.TEX0.PSM].pal == 256) ? 256 : 16;
+			uint8x16_t amin = vdupq_n_u8(0xFF);
+			uint8x16_t amax = vdupq_n_u8(0);
+			for (int i = 0; i < count * 4; i += 64)
+			{
+				const uint8x16x4_t v = vld4q_u8(bytes + i);
+				amin = vminq_u8(amin, v.val[3]);
+				amax = vmaxq_u8(amax, v.val[3]);
+			}
+			m_read.amin = vminvq_u8(amin);
+			m_read.amax = vmaxvq_u8(amax);
+#else
 			const GSVector4i* p = (const GSVector4i*)m_buff32;
 
 			GSVector4i amin, amax;
@@ -532,6 +560,7 @@ void GSClut::GetAlphaMinMax32(int& amin_out, int& amax_out)
 
 			m_read.amin = v0.min_i16(v1).extract16<0>();
 			m_read.amax = v0.max_i16(v1).extract16<1>();
+#endif
 		}
 	}
 
@@ -572,6 +601,20 @@ __forceinline void GSClut::WriteCLUT_T32_I4_CSM1(const u32* RESTRICT src, u16* R
 
 	d[0] = v0;
 	d[16] = v1;
+
+#elif defined(ARCH_ARM64)
+
+	// LD2 splits the low and high halves, then UZPs put the pairs in the order the zips below would.
+	const uint16x8x2_t a = vld2q_u16(reinterpret_cast<const u16*>(src));
+	const uint16x8x2_t b = vld2q_u16(reinterpret_cast<const u16*>(src + 8));
+	const uint32x4_t la = vreinterpretq_u32_u16(a.val[0]);
+	const uint32x4_t ha = vreinterpretq_u32_u16(a.val[1]);
+	const uint32x4_t lb = vreinterpretq_u32_u16(b.val[0]);
+	const uint32x4_t hb = vreinterpretq_u32_u16(b.val[1]);
+	vst1q_u32(reinterpret_cast<u32*>(clut), vuzp1q_u32(la, lb));
+	vst1q_u32(reinterpret_cast<u32*>(clut + 8), vuzp2q_u32(la, lb));
+	vst1q_u32(reinterpret_cast<u32*>(clut + 256), vuzp1q_u32(ha, hb));
+	vst1q_u32(reinterpret_cast<u32*>(clut + 264), vuzp2q_u32(ha, hb));
 
 #else
 
@@ -667,6 +710,14 @@ void GSClut::ReadCLUT_T32_I8(const u16* RESTRICT clut, u32* RESTRICT dst, int of
 
 __forceinline void GSClut::ReadCLUT_T32_I4(const u16* RESTRICT clut, u32* RESTRICT dst)
 {
+#if defined(ARCH_ARM64)
+	// Each entry is its low half from clut[0..15] and its high half from clut[256..271]: two interleaving stores.
+	uint16x8x2_t lo_hi0 = {vld1q_u16(clut), vld1q_u16(clut + 256)};
+	uint16x8x2_t lo_hi1 = {vld1q_u16(clut + 8), vld1q_u16(clut + 264)};
+	vst2q_u16(reinterpret_cast<u16*>(dst), lo_hi0);
+	vst2q_u16(reinterpret_cast<u16*>(dst + 8), lo_hi1);
+	return;
+#endif
 	GSVector4i* s = (GSVector4i*)clut;
 	GSVector4i* d = (GSVector4i*)dst;
 

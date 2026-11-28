@@ -82,20 +82,25 @@ namespace GSVertexKernels
 		uint8x16_t pat_m1;   // XYZF2: {X|Y<<16, Z, -, F}
 		uint8x16_t pat_xyz;  // XYZ2:  {X|Y<<16, Z32} into the low half
 		uint32x4_t q_fixup;  // Q == +0.0 rewrites to FLT_MIN
+		uint32x4_t q_nan_lane; // lane 3 set: a NaN Q rewrites to FLT_MAX
 	};
 
-	__forceinline_odr PackedParseConsts MakePackedParseConsts()
+	// `keep_gif_q`: leave a zero or NaN-looking Q as the GIF wrote it (the software
+	// renderer on ARM64, GSStqExtremes.h). Every other caller takes the fix-ups.
+	__forceinline_odr PackedParseConsts MakePackedParseConsts(bool keep_gif_q)
 	{
 		alignas(16) static constexpr u8 pat_m0[16] = {0, 1, 2, 3, 4, 5, 6, 7, 16, 20, 24, 28, 8, 9, 10, 11};
 		alignas(16) static constexpr u8 pat_m1[16] = {0, 1, 4, 5, 24, 25, 26, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 28, 0xFF, 0xFF, 0xFF};
 		alignas(16) static constexpr u8 pat_xyz[16] = {0, 1, 4, 5, 8, 9, 10, 11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 		alignas(16) static constexpr u32 q_fixup[4] = {0, 0, 0, 0x00800000};
+		alignas(16) static constexpr u32 q_nan_lane[4] = {0, 0, 0, 0xFFFFFFFFu};
 
 		PackedParseConsts k;
 		k.pat_m0 = vld1q_u8(pat_m0);
 		k.pat_m1 = vld1q_u8(pat_m1);
 		k.pat_xyz = vld1q_u8(pat_xyz);
-		k.q_fixup = vld1q_u32(q_fixup);
+		k.q_fixup = keep_gif_q ? vdupq_n_u32(0) : vld1q_u32(q_fixup);
+		k.q_nan_lane = keep_gif_q ? vdupq_n_u32(0) : vld1q_u32(q_nan_lane);
 		return k;
 	}
 
@@ -131,30 +136,41 @@ namespace GSVertexKernels
 
 	__forceinline_odr void ParsePackedSTQRGBAXYZF2_Neon(const GIFPackedReg* RESTRICT r, u32 uv, GSVector4i& m0, GSVector4i& m1)
 	{
-		ParsePackedSTQRGBAXYZF2_Neon(r, uv, MakePackedParseConsts(), m0, m1);
+		ParsePackedSTQRGBAXYZF2_Neon(r, uv, MakePackedParseConsts(false), m0, m1);
 	}
 
 	__forceinline_odr void ParsePackedSTQRGBAXYZ2_Neon(const GIFPackedReg* RESTRICT r, u64 uvfog, GSVector4i& m0, GSVector4i& m1)
 	{
-		ParsePackedSTQRGBAXYZ2_Neon(r, uvfog, MakePackedParseConsts(), m0, m1);
+		ParsePackedSTQRGBAXYZ2_Neon(r, uvfog, MakePackedParseConsts(false), m0, m1);
+	}
+#else
+	struct PackedParseConsts
+	{
+	};
+
+	__forceinline_odr PackedParseConsts MakePackedParseConsts(bool)
+	{
+		return {};
 	}
 #endif // ARCH_ARM64
 
 	// Dispatchers the fused handlers call: aarch64 takes the TBL kernels, x86
 	// keeps the legacy path.
-	__forceinline_odr void ParsePackedSTQRGBAXYZF2_Fast(const GIFPackedReg* RESTRICT r, u32 uv, GSVector4i& m0, GSVector4i& m1)
+	__forceinline_odr void ParsePackedSTQRGBAXYZF2_Fast(const GIFPackedReg* RESTRICT r, u32 uv,
+		const PackedParseConsts& k, GSVector4i& m0, GSVector4i& m1)
 	{
 #ifdef ARCH_ARM64
-		ParsePackedSTQRGBAXYZF2_Neon(r, uv, m0, m1);
+		ParsePackedSTQRGBAXYZF2_Neon(r, uv, k, m0, m1);
 #else
 		ParsePackedSTQRGBAXYZF2(r, uv, m0, m1);
 #endif
 	}
 
-	__forceinline_odr void ParsePackedSTQRGBAXYZ2_Fast(const GIFPackedReg* RESTRICT r, u64 uvfog, GSVector4i& m0, GSVector4i& m1)
+	__forceinline_odr void ParsePackedSTQRGBAXYZ2_Fast(const GIFPackedReg* RESTRICT r, u64 uvfog,
+		const PackedParseConsts& k, GSVector4i& m0, GSVector4i& m1)
 	{
 #ifdef ARCH_ARM64
-		ParsePackedSTQRGBAXYZ2_Neon(r, uvfog, m0, m1);
+		ParsePackedSTQRGBAXYZ2_Neon(r, uvfog, k, m0, m1);
 #else
 		ParsePackedSTQRGBAXYZ2(r, uvfog, m0, m1);
 #endif
@@ -183,12 +199,16 @@ namespace GSVertexKernels
 		PairUVXYZ2,     // {UV, XYZ2}: ST, colour and Q carried
 		PairRGBAQXYZ2,  // {RGBAQ, XYZ2}: ST carried, Q from the latch
 		UvTripleXYZF2,  // {UV, RGBAQ, XYZF2}, contiguous or NOP-padded: ST carried, Q from the latch
+		PairUVXYZF2,    // {UV, XYZF2}: ST, colour and Q carried, fog from the record
+		NopTripleXYZ2,  // {ST, RGBAQ, XYZ2} with NOP descriptors between them
+		PairRGBAQXYZF2, // {RGBAQ, XYZF2}: ST carried, Q from the latch
 	};
 
 	constexpr bool LayoutIsXYZF2(PackedLayout l)
 	{
 		return l == PackedLayout::TripleXYZF2 || l == PackedLayout::NopTripleXYZF2 ||
-			   l == PackedLayout::UvTripleXYZF2;
+			   l == PackedLayout::UvTripleXYZF2 || l == PackedLayout::PairUVXYZF2 ||
+			   l == PackedLayout::PairRGBAQXYZF2;
 	}
 	constexpr bool LayoutIsContiguousTriple(PackedLayout l)
 	{
@@ -197,7 +217,7 @@ namespace GSVertexKernels
 	// The {ST, RGBAQ, XYZ} triples: every field of m[0] comes from the record.
 	constexpr bool LayoutIsTriple(PackedLayout l)
 	{
-		return LayoutIsContiguousTriple(l) || l == PackedLayout::NopTripleXYZF2;
+		return LayoutIsContiguousTriple(l) || l == PackedLayout::NopTripleXYZF2 || l == PackedLayout::NopTripleXYZ2;
 	}
 	// Whether the record carries an RGBAQ descriptor beside its first one.
 	constexpr bool LayoutHasSeparateRgba(PackedLayout l)
@@ -207,13 +227,14 @@ namespace GSVertexKernels
 	// Whether the record carries a UV descriptor.
 	constexpr bool LayoutHasUV(PackedLayout l)
 	{
-		return l == PackedLayout::PairUVXYZ2 || l == PackedLayout::UvTripleXYZF2;
+		return l == PackedLayout::PairUVXYZ2 || l == PackedLayout::UvTripleXYZF2 || l == PackedLayout::PairUVXYZF2;
 	}
 	// Whether m[0] is the carry with the record's colour and the latched Q put in,
 	// ST unchanged -- what GIFPackedRegHandlerRGBA leaves in m_v.
 	constexpr bool LayoutTakesColourOverCarry(PackedLayout l)
 	{
-		return l == PackedLayout::PairRGBAQXYZ2 || l == PackedLayout::UvTripleXYZF2;
+		return l == PackedLayout::PairRGBAQXYZ2 || l == PackedLayout::UvTripleXYZF2 ||
+			   l == PackedLayout::PairRGBAQXYZF2;
 	}
 	// Whether the record carries an ST descriptor, and therefore whether the tag
 	// moves the latched Q that the next RGBAQ write will read.
@@ -253,7 +274,7 @@ namespace GSVertexKernels
 	__forceinline_odr u32 LayoutOffColour(const GIFPackedLayout& o)
 	{
 		static_assert(LayoutTakesColourOverCarry(L));
-		if constexpr (L == PackedLayout::PairRGBAQXYZ2)
+		if constexpr (L == PackedLayout::PairRGBAQXYZ2 || L == PackedLayout::PairRGBAQXYZF2)
 			return o.off_a;
 		else
 			return o.off_rgba;
@@ -326,7 +347,8 @@ namespace GSVertexKernels
 
 			if constexpr (LayoutIsTriple(L))
 			{
-				static_assert(L == PackedLayout::NopTripleXYZF2, "the contiguous triples took the branch above");
+				static_assert(L == PackedLayout::NopTripleXYZF2 || L == PackedLayout::NopTripleXYZ2,
+					"the contiguous triples took the branch above");
 
 				const GSVector4i st = GSVector4i::loadl(&rv[off_a].U64[0]);
 				GSVector4i q = GSVector4i::loadl(&rv[off_a].U64[1]);
@@ -402,7 +424,8 @@ namespace GSVertexKernels
 			// m[0].
 			if constexpr (LayoutIsTriple(L))
 			{
-				static_assert(L == PackedLayout::NopTripleXYZF2, "the contiguous triples took the branches above");
+				static_assert(L == PackedLayout::NopTripleXYZF2 || L == PackedLayout::NopTripleXYZ2,
+					"the contiguous triples took the branches above");
 
 				const uint8x16x2_t st_rgba = {vld1q_u8(reinterpret_cast<const u8*>(rv + off_a)),
 					vld1q_u8(reinterpret_cast<const u8*>(rv + LayoutOffRgba<L>(off)))};
@@ -418,8 +441,7 @@ namespace GSVertexKernels
 				// See the portable branch above for why this layout needs it and
 				// the contiguous triples do not.
 				const float32x4_t f = vreinterpretq_f32_u32(v0);
-				const uint32x4_t q_lane = vsetq_lane_u32(0xFFFFFFFFu, vdupq_n_u32(0), 3);
-				const uint32x4_t q_is_nan = vbicq_u32(q_lane, vceqq_f32(f, f));
+				const uint32x4_t q_is_nan = vbicq_u32(k.q_nan_lane, vceqq_f32(f, f));
 				v0 = vbslq_u32(q_is_nan, vreinterpretq_u32_f32(vdupq_n_f32(FLT_MAX)), v0);
 
 				m0 = GSVector4i(vreinterpretq_s32_u32(v0));
@@ -445,7 +467,7 @@ namespace GSVertexKernels
 			}
 			else
 			{
-				static_assert(L == PackedLayout::PairUVXYZ2);
+				static_assert(L == PackedLayout::PairUVXYZ2 || L == PackedLayout::PairUVXYZF2);
 				m0 = carry;
 			}
 
@@ -474,10 +496,10 @@ namespace GSVertexKernels
 	// The dispatcher the per-vertex paths call.
 	template <PackedLayout L>
 	__forceinline_odr void ParsePackedRecord_Fast(const GIFPackedReg* RESTRICT rv, const GIFPackedLayout& off,
-		u64 uvfog, const GSVector4i& carry, GSVector4i& m0, GSVector4i& m1)
+		u64 uvfog, const GSVector4i& carry, const PackedParseConsts& k, GSVector4i& m0, GSVector4i& m1)
 	{
 #ifdef ARCH_ARM64
-		ParsePackedRecord_Neon<L>(rv, off, uvfog, carry, MakePackedParseConsts(), m0, m1);
+		ParsePackedRecord_Neon<L>(rv, off, uvfog, carry, k, m0, m1);
 #else
 		ParsePackedRecord<L>(rv, off, uvfog, carry, m0, m1);
 #endif
@@ -850,6 +872,16 @@ namespace GSVertexKernels
 		return {cull.x, cull.y, cull.z, cull.w};
 	}
 
+	// The band of a coordinate where the class has no cull grid. Away from native the shipped box trims one
+	// sub-texel off a bottom/right edge that sits on a pixel boundary (RoundCullRect), so on one axis it is empty
+	// exactly when the vertices share a coordinate, or span two neighbours the higher of which is a multiple of 16.
+	// Merging each 16k - 1 into 16k turns that into equality: v + 1 when v is 15 mod 16, v otherwise. Two's
+	// complement makes the "15 mod 16" test right for negative coordinates too, as the trim's own & 0xF is.
+	__forceinline_odr int TrimKey(int v)
+	{
+		return v + static_cast<int>((v & 15) == 15);
+	}
+
 	// Build one mirror entry from a vertex's window position.
 	//
 	// `banded` selects which coordinate space the outcode compares in: bands at
@@ -865,12 +897,16 @@ namespace GSVertexKernels
 	// same two sample points", and with a phase those points are phase + k*step.
 	// It is 1 at native and wherever the phase is zero, which is every mode but
 	// HalfPixelOffset::Native.
+	//
+	// `band_shift` 0 means the class has no cull grid (a triangle at an upscale that is not a power of two, a sprite
+	// at any upscale), and then the band fields carry TrimKey instead: equal keys on an axis for every vertex of a
+	// prim is exactly the shipped trim box being empty on that axis, so CullTestScalar's one equality test serves.
 	template <bool banded>
 	__forceinline_odr CullMirrorEntry MakeCullMirrorEntry(
 		int wx, int wy, const CullBounds& bounds, int band_shift, int band_bias_x = 1, int band_bias_y = 1)
 	{
-		const int bx = (wx - band_bias_x) >> band_shift;
-		const int by = (wy - band_bias_y) >> band_shift;
+		const int bx = (band_shift == 0) ? TrimKey(wx) : ((wx - band_bias_x) >> band_shift);
+		const int by = (band_shift == 0) ? TrimKey(wy) : ((wy - band_bias_y) >> band_shift);
 		const int cx = banded ? bx : wx;
 		const int cy = banded ? by : wy;
 
@@ -1014,7 +1050,14 @@ namespace GSVertexKernels
 				// {S/Q, T/Q, Q, Q}, mask NaN lanes out of the min/max chains,
 				// record them in tnan.
 				const GSVector4 stq_raw = GSVector4::cast(m0);
+#ifdef ARCH_ARM64
+				// Only S/Q and T/Q are needed, so a two-lane FDIV does (same IEEE results, half the divider time).
+				const float32x4_t raw = stq_raw.v4s;
+				const float32x2_t q2 = vdup_laneq_f32(raw, 3);
+				const GSVector4 stq(vcombine_f32(vdiv_f32(vget_low_f32(raw), q2), q2));
+#else
 				const GSVector4 stq = (stq_raw / stq_raw.wwww()).xyww(stq_raw);
+#endif
 
 				const GSVector4i nan = GSVector4i::cast(stq != stq);
 				const GSVector4 keep = GSVector4::cast(~nan);

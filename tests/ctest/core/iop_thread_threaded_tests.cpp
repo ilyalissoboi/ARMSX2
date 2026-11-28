@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
-// The IOP thread as the VM uses it in Threaded mode (IOP thread design sections 3, 4, 5 and 7): the Threaded
-// instance of the EE event test, the IOP thread that paces itself from the EE's watermark, the items that
-// cross in each direction, and the SIF pumps that run on the EE thread with the IOP stopped (variant R).
+// The IOP thread as the VM uses it in Threaded mode: the Threaded instance of the EE event test, the IOP
+// thread that paces itself from the EE's watermark, the items that cross in each direction, and the SIF
+// pumps that run on the EE thread with the IOP stopped.
 //
-// The thread object is tested on its own in iop_thread_tests.cpp. What is tested here is the glue: the
-// bridges, the event test, the books the EE keeps for a savestate, the pump. The IOP's CPU is a fake that
-// records which thread ran it, with what budget, and can run a function inside each slice or hold the slice
-// until the test lets it go. The EE is the test thread, which runs the real Threaded event test.
+// The thread object is tested on its own in iop_thread_tests.cpp; this file tests the glue: the bridges,
+// the event test, the books the EE keeps for a savestate, the pump. The IOP's CPU is a fake that records
+// which thread ran it, with what budget, and can run a function inside each slice or hold the slice until
+// the test lets it go. The EE is the test thread, which runs the real Threaded event test.
 //
 // The event test returns at once unless the VM is Running, and the only way to say that without a VM is
 // VMManager::Internal::SetStateForTests, which exists in builds with the recompiler test hooks. The tests
@@ -28,6 +28,7 @@
 #include "IopThread/OwnerAsserts.h"
 #include "IopThreadTestSupport.h"
 #include "PerformanceMetrics.h"
+#include "ps2/HwInternal.h"
 #include "R3000A.h"
 #include "R5900.h"
 #include "SIO/Pad/Pad.h"
@@ -72,8 +73,6 @@ namespace
 		host.performance_cores = 4;
 		return host;
 	}
-
-	// ---- the fake IOP CPU
 
 	struct SliceCall
 	{
@@ -143,8 +142,8 @@ namespace
 		{
 			if (std::chrono::steady_clock::now() > end)
 				return false;
-			// What the next event test does for a parked IOP: wake it if it has budget (design 3.9, the accepted lost
-			// wake-up), and serve what it asks of the EE.
+			// What the next event test does for a parked IOP: wake it if it has budget (a lost wake-up is
+			// accepted), and serve what it asks of the EE.
 			IopThread::g_thread.Wake();
 			if (serve)
 				IopThread::g_thread.DrainI2E();
@@ -176,6 +175,7 @@ namespace
 			m_lag = EmuConfig.Speedhacks.iopThreadLag;
 			m_iop_thread = EmuConfig.Speedhacks.iopThread;
 			m_lockstep = EmuConfig.Speedhacks.iopThreadLockstep;
+			m_defer_sif = EmuConfig.Speedhacks.iopThreadDeferSif;
 			m_next_delta = nextDeltaCounter;
 			m_next_start = nextStartCounter;
 			m_psx_next_delta = psxNextDeltaCounter;
@@ -239,6 +239,7 @@ namespace
 			EmuConfig.Speedhacks.iopThreadLag = m_lag;
 			EmuConfig.Speedhacks.iopThread = m_iop_thread;
 			EmuConfig.Speedhacks.iopThreadLockstep = m_lockstep;
+			EmuConfig.Speedhacks.iopThreadDeferSif = m_defer_sif;
 			IopThread::ChooseMode();
 			nextDeltaCounter = m_next_delta;
 			nextStartCounter = m_next_start;
@@ -278,7 +279,6 @@ namespace
 			ASSERT_EQ(IopThread::g_thread.Mode(), IopThreadMode::Threaded);
 		}
 
-		// One EE event test: the EE has run `cycles` more.
 		void EventTest(u32 cycles)
 		{
 			cpuRegs.cycle += cycles;
@@ -324,7 +324,7 @@ namespace
 		R5900cpu* m_cpu_provider;
 		BaseVUmicroCPU* m_vu0;
 		BaseVUmicroCPU* m_vu1;
-		bool m_vu_thread, m_iop_thread, m_lockstep;
+		bool m_vu_thread, m_iop_thread, m_lockstep, m_defer_sif;
 		s32 m_lag;
 		s32 m_next_delta, m_psx_next_delta;
 		u64 m_next_start, m_psx_next_start;
@@ -335,8 +335,6 @@ namespace
 		s32 m_min_slice;
 	};
 } // namespace
-
-// ---------------------------------------------------------------- the event test
 
 TEST_F(ThreadedMachine, TheThreadedEventTestPublishesTheWatermarkAndLeavesTheIopToItsThread)
 {
@@ -480,7 +478,6 @@ TEST_F(ThreadedMachine, AnEventOfTheIopsOwnRunsASliceEvenWithNoBudget)
 	StartThreaded();
 	EventTest(2000);
 	ASSERT_TRUE(WaitForIop(cpuRegs.cycle));
-	// Let it go back to sleep, with nothing left to run.
 	ASSERT_TRUE(WaitFor([] { return IopThread::g_thread.IsParked(); }));
 	const u32 slices_before = s_slices_started.load();
 	{
@@ -593,8 +590,6 @@ TEST_F(ThreadedMachine, WithNoIopThreadTheThreadedInstanceRunsTheSliceItselfAsOf
 	for (size_t i = 0; i < off.first.size(); i++)
 		EXPECT_TRUE(off.first[i] == threaded.first[i]) << "event test " << i;
 }
-
-// ---------------------------------------------------------------- IOP to EE
 
 TEST_F(ThreadedMachine, TheIopRaisesTheSbusInterruptThroughTheQueueAndTheEeWritesIntcStat)
 {
@@ -739,9 +734,9 @@ TEST_F(ThreadedMachine, TheIopSchedulesItsOwnEventsAndWritesNothingOfTheEesSched
 		seen.iop_break_before = psxRegs.iopBreak;
 		iopEventAction = false;
 		psxRegs.iopNextEventCycle = psxRegs.cycle + 5000;
-		EeBridge::ScheduleEeEvent(10); // C3: PSX_INT
-		EeBridge::IopInterruptPending(); // C4: iopTestIntc
-		EeBridge::BreakIopSlice(); // C5: an EE event inside a slice
+		EeBridge::ScheduleEeEvent(10); // PSX_INT
+		EeBridge::IopInterruptPending(); // iopTestIntc
+		EeBridge::BreakIopSlice(); // an EE event inside a slice
 		seen.ee_next_event_after = cpuRegs.nextEventCycle;
 		seen.iop_cycle_ee_after = psxRegs.iopCycleEE;
 		seen.iop_break_after = psxRegs.iopBreak;
@@ -763,8 +758,6 @@ TEST_F(ThreadedMachine, TheIopSchedulesItsOwnEventsAndWritesNothingOfTheEesSched
 	EXPECT_LE(static_cast<s32>(seen.iop_next_event_after - static_cast<u32>(seen.iop_cycle)), 2) << "and its next branch comes forward";
 	EXPECT_EQ(s_violations.load(), 0u);
 }
-
-// ---------------------------------------------------------------- EE to IOP
 
 TEST_F(ThreadedMachine, AnItemTheEePostsIsAppliedByTheIopThreadAndTheEeDoesNotWaitForIt)
 {
@@ -817,6 +810,7 @@ namespace
 		},
 		[](u32 line) { Record("iop_irq", line); },
 		[](u32 job) { Record("job", job); },
+		[](u32 channel) { Record("sif_pump", channel); },
 	};
 
 	// A Recorder whose vblank_end action also reads the fake IOP's clock.
@@ -845,7 +839,7 @@ TEST_F(ThreadedMachine, AnItemIsNotAppliedBeforeTheIopsClockReachesItsStamp)
 {
 	REQUIRE_ARM64_HOST();
 	Reset();
-	// Where the IOP starts: the EE's cycle less what the IOP is owed (design 9.1).
+	// Where the IOP starts: the EE's cycle less what the IOP is owed.
 	const u64 start = static_cast<u64>(cpuRegs.cycle) - static_cast<u64>(static_cast<s64>(EEsCycle));
 	StartThreaded();
 	s_advance_at_apply = ~0ull;
@@ -859,10 +853,9 @@ TEST_F(ThreadedMachine, AnItemIsNotAppliedBeforeTheIopsClockReachesItsStamp)
 		std::lock_guard lock(s_seen_mutex);
 		return s_seen && !s_seen->empty();
 	}));
-	// The item was applied after the IOP reached the stamp. The IOP's clock at the moment of the apply is what the fake slices had
-	// added up by then. (Not PublishedPos(): the thread applies the items that fall due in a slice and publishes its position
-	// after them, IopThread.cpp RunOneSlice, so a published position read when the item is first seen can still be the previous
-	// slice's. A test that compared with it failed once in 40 repeats of the suites on a loaded machine.)
+	// The IOP's clock when the item was applied is what the fake slices had added up by then. Not PublishedPos():
+	// the thread applies the items that fall due in a slice and publishes its position after them (RunOneSlice),
+	// so a position read when the item is first seen can still be the previous slice's.
 	ASSERT_NE(s_advance_at_apply.load(), ~0ull);
 	EXPECT_GE(static_cast<s64>(start + s_advance_at_apply.load() - stamp), 0);
 	// And the position does get published, after the item.
@@ -870,8 +863,6 @@ TEST_F(ThreadedMachine, AnItemIsNotAppliedBeforeTheIopsClockReachesItsStamp)
 	std::lock_guard lock(s_seen_mutex);
 	EXPECT_STREQ(recorder.Items()[0].what, "vblank_end");
 }
-
-// ---------------------------------------------------------------- SIF, variant R
 
 namespace
 {
@@ -994,10 +985,9 @@ TEST_F(ThreadedMachine, AnEeStartedSifPumpStillHoldsTheIopWhenTheVmIsStoppingAnd
 	// The VM has been asked to stop and the IOP is in the middle of a slice that takes much longer than the first stop check
 	// of a spin. The EE thread is still in guest code (it leaves at its next event test), so a SIF pump can start in that
 	// window. It must wait for the IOP like any other: a pump that went on without the hold would run the IOP's half of the
-	// transfer beside the IOP thread. Found by stopping armsx2-sdl while a game was running.
+	// transfer beside the IOP thread.
 	VMManager::Internal::SetStateForTests(VMState::Stopping);
 
-	// The hold itself.
 	s_hold_slice = true;
 	std::thread release([] {
 		std::this_thread::sleep_for(50ms);
@@ -1023,7 +1013,319 @@ TEST_F(ThreadedMachine, AnEeStartedSifPumpStillHoldsTheIopWhenTheVmIsStoppingAnd
 	EXPECT_EQ(s_violations.load(), violations_before) << "the IOP's half of the pump ran with the IOP not held";
 }
 
-// ---------------------------------------------------------------- the books
+namespace
+{
+	// The IOP's clock (the fake slices' running total) when a deferred pump item was applied, and the thread that did it.
+	std::atomic<u64> s_advance_at_sif_item{~0ull};
+	std::atomic<u32> s_sif_items{0};
+	std::atomic<u32> s_sif_channel_mask{0};
+	std::thread::id s_sif_item_thread;
+
+	// A table whose SifPump action does what the real one does (the IOP posts the pump to the EE and blocks until it
+	// has run), with LoggedPump standing in for the transfer.
+	const IopThread::E2IActions kDeferredPumpActions = {
+		[] {},
+		[] {},
+		[] {},
+		[] {},
+		[](u32) {},
+		[](u32) {},
+		[](u32 channel) {
+			s_advance_at_sif_item.store(s_fake_advance.load());
+			s_sif_item_thread = std::this_thread::get_id();
+			s_sif_channel_mask.fetch_or(1u << channel);
+			s_sif_items.fetch_add(1);
+			IopThread::RunSifPumpOnEe(&LoggedPump);
+		},
+	};
+
+	class DeferredPumpActions
+	{
+	public:
+		DeferredPumpActions()
+		{
+			s_advance_at_sif_item = ~0ull;
+			s_sif_items = 0;
+			s_sif_channel_mask = 0;
+			m_previous = IopThread::SetE2IActionsForTests(&kDeferredPumpActions);
+		}
+		~DeferredPumpActions() { IopThread::SetE2IActionsForTests(m_previous); }
+
+	private:
+		const IopThread::E2IActions* m_previous;
+	};
+} // namespace
+
+TEST_F(ThreadedMachine, WithTheDeferralOffAnEeStartedSifPumpIsNotDeferred)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded();
+	EmuConfig.Speedhacks.iopThreadDeferSif = false;
+	Recorder recorder;
+
+	EXPECT_FALSE(IopThread::DeferSifPump(0));
+	EXPECT_FALSE(IopThread::DeferSifPump(1));
+	EXPECT_EQ(IopThread::GetStats().items_applied, 0u);
+	EXPECT_TRUE(recorder.Items().empty());
+}
+
+TEST_F(ThreadedMachine, ADeferredSifPumpPostsAnItemAndTheEeDoesNotHoldTheIop)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded();
+	EmuConfig.Speedhacks.iopThreadDeferSif = true;
+	Recorder recorder;
+
+	// The IOP is busy in a slice that will not end, so a hold would not be granted until it did.
+	s_hold_slice = true;
+	EventTest(1000);
+	ASSERT_TRUE(WaitFor([] { return s_slices_started.load() >= 1; }));
+	cpuRegs.cycle += 200;
+
+	const auto begin = std::chrono::steady_clock::now();
+	EXPECT_TRUE(IopThread::DeferSifPump(0));
+	EXPECT_TRUE(IopThread::DeferSifPump(1));
+	EXPECT_LT(std::chrono::steady_clock::now() - begin, 1s) << "the EE waited for the IOP";
+	EXPECT_EQ(IopThread::GetStats().hold_requests, 0u) << "a deferred pump takes no hold";
+	EXPECT_TRUE(recorder.Items().empty()) << "an item was applied while the IOP was inside a slice";
+
+	s_hold_slice = false;
+	ASSERT_TRUE(WaitFor([&] {
+		std::lock_guard lock(s_seen_mutex);
+		return s_seen && s_seen->size() >= 2;
+	}));
+	std::lock_guard lock(s_seen_mutex);
+	ASSERT_EQ(recorder.Items().size(), 2u);
+	EXPECT_STREQ(recorder.Items()[0].what, "sif_pump");
+	EXPECT_EQ(recorder.Items()[0].arg, 0u);
+	EXPECT_STREQ(recorder.Items()[1].what, "sif_pump");
+	EXPECT_EQ(recorder.Items()[1].arg, 1u);
+	for (const Applied& item : recorder.Items())
+		EXPECT_NE(item.thread, std::this_thread::get_id()) << item.what << " ran on the EE thread";
+}
+
+TEST_F(ThreadedMachine, ADeferredSifPumpRunsWhenTheIopReachesTheStampAndThePumpRunsOnTheEeThread)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	const u64 start = static_cast<u64>(cpuRegs.cycle) - static_cast<u64>(static_cast<s64>(EEsCycle));
+	StartThreaded();
+	EmuConfig.Speedhacks.iopThreadDeferSif = true;
+	DeferredPumpActions actions;
+	PumpLog log;
+	s_pump_log = &log;
+
+	cpuRegs.cycle += 40000;
+	const u64 stamp = cpuRegs.cycle;
+	ASSERT_TRUE(IopThread::DeferSifPump(1));
+	// The EE serves the IOP's request at its next drain, here the WaitFor loop's.
+	ASSERT_TRUE(WaitFor([&] {
+		std::lock_guard lock(log.mutex);
+		return !log.order.empty();
+	}));
+	ASSERT_TRUE(WaitFor([] { return s_sif_items.load() >= 1; }));
+	s_pump_log = nullptr;
+
+	ASSERT_NE(s_advance_at_sif_item.load(), ~0ull);
+	EXPECT_GE(static_cast<s64>(start + s_advance_at_sif_item.load() - stamp), 0) << "the item was applied before the IOP's clock reached its stamp";
+	EXPECT_NE(s_sif_item_thread, std::this_thread::get_id());
+	EXPECT_EQ(s_sif_channel_mask.load(), 2u);
+	ASSERT_EQ(log.order.size(), 1u);
+	EXPECT_EQ(log.pump_thread, std::this_thread::get_id()) << "the pump touches both machines: it runs on the EE thread";
+	EXPECT_TRUE(log.allowed_inside);
+	const IopThread::Stats stats = IopThread::GetStats();
+	EXPECT_EQ(stats.calls_posted, 1u);
+	EXPECT_EQ(stats.calls_served, 1u);
+	EXPECT_EQ(stats.hold_requests, 0u);
+	EXPECT_EQ(s_violations.load(), 0u);
+}
+
+TEST_F(ThreadedMachine, AHoldTakenWhileDeferredSifPumpsAreQueuedAppliesThemBeforeItIsGranted)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded();
+	EmuConfig.Speedhacks.iopThreadDeferSif = true;
+	DeferredPumpActions actions;
+	PumpLog log;
+	s_pump_log = &log;
+
+	// Two pumps queued, the IOP not yet at their stamps. A hold (a savestate, a pause, a settings change) catches the
+	// IOP up to the EE's cycle: each item then makes the IOP post a pump and block, and the EE, spinning in the
+	// hold, has to serve it, or the hold and the IOP wait for each other.
+	cpuRegs.cycle += 30000;
+	ASSERT_TRUE(IopThread::DeferSifPump(0));
+	cpuRegs.cycle += 30000;
+	ASSERT_TRUE(IopThread::DeferSifPump(1));
+	cpuRegs.cycle += 30000;
+	{
+		IopThread::VmHold hold(IopThread::HoldKind::Emulation);
+		EXPECT_EQ(IopThread::g_thread.HoldDepth(), 1u);
+		std::lock_guard lock(log.mutex);
+		EXPECT_EQ(log.order.size(), 2u) << "the hold was granted with a deferred pump still queued";
+	}
+	s_pump_log = nullptr;
+	EXPECT_EQ(s_sif_channel_mask.load(), 3u);
+	EXPECT_EQ(IopThread::GetStats().calls_served, 2u);
+	EXPECT_EQ(s_violations.load(), 0u);
+}
+
+TEST_F(ThreadedMachine, TheRealPumpsRunOnTheEeThreadWhenTheIopReachesThemAndTakeNoHold)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded();
+	EmuConfig.Speedhacks.iopThreadDeferSif = true;
+	cpuRegs.cycle += 5000; // the IOP is behind
+
+	// The real table, the real pumps: the EE's SIF0 and SIF1 starts post items and go on, the IOP applies them and
+	// has the EE run SIF0DmaFromEe and SIF1DmaFromEe. The pump asserts the IOP side (a CallOnEE function on the EE
+	// thread) and the EE side (not the IOP thread) of every step it takes.
+	IopBridge::Sif0Pump();
+	IopBridge::Sif1Pump();
+	EXPECT_EQ(IopThread::GetStats().hold_requests, 0u);
+	ASSERT_TRUE(WaitFor([] { return IopThread::GetStats().calls_served >= 2; }));
+
+	const IopThread::Stats stats = IopThread::GetStats();
+	EXPECT_EQ(stats.calls_posted, 2u);
+	EXPECT_EQ(stats.calls_served, 2u);
+	EXPECT_EQ(stats.sif_ee_pumps, 0u) << "a deferred pump is not a pump that held the IOP";
+	EXPECT_EQ(stats.sif_deferred, 2u);
+	EXPECT_EQ(stats.sif_deferred_applied, 2u);
+	EXPECT_EQ(stats.emu_hold_requests, 0u);
+	EXPECT_EQ(s_violations.load(), 0u);
+}
+
+// The near bound for the SBUS mailbox. The IOP is parked inside its first fake slice, the EE is far past the default lag
+// but inside a much larger configured one, so the event test lets it go and only the mailbox access waits.
+TEST_F(ThreadedMachine, AnSbusAccessWaitsForTheIopToComeWithinTheDefaultLagWhenTheConfiguredLagIsLarger)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded(200000);
+	s_hold_slice = true;
+	EventTest(100000);
+	ASSERT_TRUE(WaitFor([] { return s_slices_started.load() >= 1; }));
+	ASSERT_GT(static_cast<s64>(cpuRegs.cycle - IopThread::g_thread.PublishedPos()), IopThread::kDefaultLag);
+	EXPECT_EQ(IopThread::GetStats().lag_spins, 0u) << "the event test waited: the lag was not the large one";
+
+	std::thread release([] {
+		std::this_thread::sleep_for(100ms);
+		s_hold_slice = false;
+	});
+	const auto begin = std::chrono::steady_clock::now();
+	IopThread::EeSbusNearBound(cpuRegs.cycle);
+	const auto waited = std::chrono::steady_clock::now() - begin;
+	release.join();
+
+	EXPECT_GE(waited, 80ms) << "the access went through while the IOP was far behind";
+	EXPECT_LE(static_cast<s64>(cpuRegs.cycle - IopThread::g_thread.PublishedPos()), IopThread::kDefaultLag);
+	const IopThread::Stats stats = IopThread::GetStats();
+	EXPECT_EQ(stats.lag_spins, 0u) << "the near bound's wait is not counted as a lag-bound wait";
+	EXPECT_EQ(stats.near_waits, 1u);
+	EXPECT_GT(stats.near_wait_iterations, 0u);
+	EXPECT_GE(stats.near_wait_ns, 80'000'000u);
+}
+
+TEST_F(ThreadedMachine, TheEesRealMailboxHandlersEachWaitAtTheNearBound)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded(200000);
+
+	const u32 regs[] = {SBUS_F200, SBUS_F210, SBUS_F220, SBUS_F230, SBUS_F240, SBUS_F260};
+	for (int op = 0; op < 2; op++)
+	{
+		for (const u32 reg : regs)
+		{
+			s_hold_slice = true;
+			s_slices_started = 0;
+			EventTest(100000);
+			ASSERT_TRUE(WaitFor([] { return s_slices_started.load() >= 1; }));
+			ASSERT_GT(static_cast<s64>(cpuRegs.cycle - IopThread::g_thread.PublishedPos()), IopThread::kDefaultLag);
+
+			std::thread release([] {
+				std::this_thread::sleep_for(60ms);
+				s_hold_slice = false;
+			});
+			const auto begin = std::chrono::steady_clock::now();
+			if (op == 0)
+				(void)hwRead32<0x0f>(reg);
+			else
+				hwWrite32<0x0f>(reg, 0);
+			const auto waited = std::chrono::steady_clock::now() - begin;
+			release.join();
+			EXPECT_GE(waited, 45ms) << (op == 0 ? "read " : "write ") << std::hex << reg << " did not wait";
+			EXPECT_LE(static_cast<s64>(cpuRegs.cycle - IopThread::g_thread.PublishedPos()), IopThread::kDefaultLag);
+		}
+	}
+}
+
+TEST_F(ThreadedMachine, AnSbusAccessDoesNotWaitWhenTheConfiguredLagIsNotAboveTheDefault)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded(IopThread::kDefaultLag);
+	s_hold_slice = true;
+	EventTest(1000);
+	ASSERT_TRUE(WaitFor([] { return s_slices_started.load() >= 1; }));
+	cpuRegs.cycle += 100000; // far behind, and no event test has made the lag bound wait yet
+
+	const auto begin = std::chrono::steady_clock::now();
+	IopThread::EeSbusNearBound(cpuRegs.cycle);
+	(void)hwRead32<0x0f>(SBUS_F200);
+	EXPECT_LT(std::chrono::steady_clock::now() - begin, 500ms);
+	s_hold_slice = false;
+}
+
+TEST_F(ThreadedMachine, AnSbusAccessDoesNotWaitWhenTheIopIsWithinTheDefaultLag)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded(200000);
+	s_hold_slice = true;
+	EventTest(1000);
+	ASSERT_TRUE(WaitFor([] { return s_slices_started.load() >= 1; }));
+	cpuRegs.cycle += 10000; // behind, but by less than the default lag
+
+	const auto begin = std::chrono::steady_clock::now();
+	IopThread::EeSbusNearBound(cpuRegs.cycle);
+	EXPECT_LT(std::chrono::steady_clock::now() - begin, 500ms);
+	s_hold_slice = false;
+	EXPECT_EQ(IopThread::GetStats().near_waits, 0u);
+}
+
+TEST_F(ThreadedMachine, AnSbusAccessWithTheIopHeldDoesNotWait)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded(200000);
+	cpuRegs.cycle += 100000;
+	{
+		IopThread::VmHold hold(IopThread::HoldKind::Emulation);
+		const auto begin = std::chrono::steady_clock::now();
+		IopThread::EeSbusNearBound(cpuRegs.cycle);
+		(void)hwRead32<0x0f>(SBUS_F240);
+		EXPECT_LT(std::chrono::steady_clock::now() - begin, 500ms) << "a held IOP cannot catch up";
+	}
+}
+
+TEST_F(ThreadedMachine, NothingIsDeferredWhileTheIopIsHeld)
+{
+	REQUIRE_ARM64_HOST();
+	Reset();
+	StartThreaded();
+	EmuConfig.Speedhacks.iopThreadDeferSif = true;
+	Recorder recorder;
+	cpuRegs.cycle += 5000;
+	{
+		IopThread::VmHold hold(IopThread::HoldKind::Emulation);
+		EXPECT_FALSE(IopThread::DeferSifPump(0)) << "the IOP is stopped: the pump runs in place";
+	}
+	EXPECT_TRUE(recorder.Items().empty());
+}
 
 TEST_F(ThreadedMachine, AStartedThreadTakesItsPositionFromTheBooks)
 {
@@ -1117,8 +1419,6 @@ TEST_F(ThreadedMachine, ANewLagBoundReachesTheRunningThread)
 	EXPECT_EQ(IopThread::g_thread.Lag(), IopThread::kMinLag);
 }
 
-// ---------------------------------------------------------------- the pad's analog button
-
 TEST_F(ThreadedMachine, TheAnalogButtonsToggleRunsOnTheIopThreadInThreaded)
 {
 	REQUIRE_ARM64_HOST();
@@ -1154,7 +1454,7 @@ TEST_F(ThreadedMachine, TheAnalogButtonsToggleRunsOnTheIopThreadInThreaded)
 	pad->Set(16, 1.0f);
 	EXPECT_NE(pad->IsAnalogLightEnabled(), now) << "a toggle posted to a thread that is not there was lost";
 
-	// Off: the toggle is the direct call it always was.
+	// Off: the toggle is a direct call.
 	IopThread::StopThread();
 	const bool then = pad->IsAnalogLightEnabled();
 	pad->Set(16, 0.0f);
@@ -1163,8 +1463,6 @@ TEST_F(ThreadedMachine, TheAnalogButtonsToggleRunsOnTheIopThreadInThreaded)
 
 	Pad::Shutdown();
 }
-
-// ---------------------------------------------------------------- placement (step 14)
 
 TEST_F(ThreadedMachine, AThreadedThreadIsOneMoreThreadToPlace)
 {
@@ -1209,14 +1507,12 @@ TEST_F(ThreadedMachine, AThreadedThreadCanBeMovedToAnotherProcessorWhileItRuns)
 	EXPECT_EQ(handle.GetAffinity(), allowed);
 }
 
-// ---------------------------------------------------------------- a settings change while the VM is paused
-
 TEST_F(ThreadedMachine, TurningTheThreadOnWhilePausedStartsItHeldAndTheResumeLetsItRun)
 {
 	REQUIRE_ARM64_HOST();
 	Reset();
 
-	// The VM is paused: SetState took the pause hold on the way in (design 9.3). The player opens the settings and ticks
+	// The VM is paused, so SetState took the pause hold on the way in. The player opens the settings and ticks
 	// the box; ApplySettings holds around the change and the thread starts.
 	IopThread::OnVmPaused(true);
 	{
@@ -1276,8 +1572,6 @@ TEST_F(ThreadedMachine, TurningTheThreadOffWhilePausedStopsItAndAnotherToggleBri
 	ASSERT_TRUE(WaitFor([] { return s_slices_started.load() >= 1; }));
 	EXPECT_EQ(s_violations.load(), 0u);
 }
-
-// ---------------------------------------------------------------- the thread's CPU time in the metrics
 
 TEST_F(ThreadedMachine, AThreadedThreadIsRegisteredWithTheMetricsFromItsStartToItsStopAndAgainAfterARestart)
 {

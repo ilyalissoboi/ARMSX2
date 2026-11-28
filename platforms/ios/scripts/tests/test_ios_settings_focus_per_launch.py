@@ -2,11 +2,11 @@
 
 import unittest
 
-from ios_source import MODELS, SWIFT, block, read, without_comments
+from ios_source import SWIFT, block, read, swift, without_comments
 
 
-ROUTER = MODELS / "MenuControllerInputRouter.swift"
-SETTINGS = SWIFT / "Views/Settings/SettingsRootView.swift"
+ROUTERS = sorted(SWIFT.rglob("MenuControllerInputRouter*.swift"))
+SETTINGS = swift("SettingsRootView.swift")
 
 
 class SettingsFocusPerLaunch(unittest.TestCase):
@@ -14,7 +14,7 @@ class SettingsFocusPerLaunch(unittest.TestCase):
     had used last time, because every Settings page saved its focused row in UserDefaults."""
 
     def test_the_router_keeps_focus_in_memory(self):
-        router = without_comments(read(ROUTER))
+        router = "\n".join(without_comments(read(path)) for path in ROUTERS)
         self.assertNotIn("ARMSX2iOSControllerFocus.", router)
         for name in ("func rememberNavigationFocusKey", "func rememberedNavigationFocusKey"):
             with self.subTest(function=name):

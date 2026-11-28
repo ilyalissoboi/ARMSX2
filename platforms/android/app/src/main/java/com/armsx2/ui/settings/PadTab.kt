@@ -304,7 +304,7 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
             //
             // Or every controller on player 1, for one person who docks the handheld: its own
             // controls and the pad it is docked with then both play, with nothing to assign.
-            val allToPlayer1 = remember(refreshToken.intValue) { com.armsx2.input.PadRouter.allToPlayer1 }
+            val allToPlayer1 = com.armsx2.input.PadRouter.allToPlayer1
             ToggleRow(
                 str("pad.allToPlayer1.label"),
                 allToPlayer1,
@@ -361,11 +361,10 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
                         },
                     )
                 }
+            }
+            // Keep the switch available after takeover removes the Android input device.
+            if (pads.isNotEmpty() || com.armsx2.input.UsbRumble.takeover) {
                 SettingsDivider()
-                // Taking the pad over on USB is the only way to reach a PlayStation controller's
-                // motors when the platform's own vibrator for it does nothing. It claims the
-                // pad's single HID interface, so input has to come through us too -- which is
-                // why it is a switch and not something done quietly on the user's behalf.
                 ToggleRow(
                     str("pad.usbTakeover.label"),
                     com.armsx2.input.UsbRumble.takeover,
@@ -508,11 +507,10 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
                         )
                     }
                     // Analog pressure — L2/R2 only, because they are the only PS2 buttons a
-                    // handheld's analog triggers map onto. OFF (the default) is exactly the
-                    // behaviour this frontend has always had, so pads that never had the problem
-                    // are untouched. ON makes the trigger AXIS the sole owner of the button:
-                    // a pad that reports its trigger BOTH as an axis and as a key event no longer
-                    // lets the key event slam a half-pull to full — see sendTrigger.
+                    // handheld's analog triggers map onto. ON shows and applies the response
+                    // curve below. The trigger's travel reaches the game either way; a pad that
+                    // also reports the trigger as a key has that key dropped in both modes
+                    // (MainActivityRuntime.dispatchGameplayKey).
                     if (ControllerMappings.isTriggerAction(action)) {
                         val pressure = remember(action.id, editPlayer.intValue, refreshToken.intValue) {
                             mutableStateOf(
@@ -533,7 +531,7 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "\u21b3 Analog pressure (use travel, not the button press)",
+                                "\u21b3 Analog pressure (response curve)",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 14.sp,
                                 modifier = Modifier.weight(1f),
@@ -543,12 +541,9 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
                             // that pad reports no analog axis on this side, i.e. its triggers are
                             // digital and the toggle cannot help.
                             //
-                            // Muted while the option is OFF: in that mode the digital key event
-                            // is deliberately left alone, so on a pad that reports a trigger both
-                            // ways the game gets a full press once that key fires regardless of
-                            // what this reads. Accented when ON, where it IS what the PS2
-                            // receives. It stays visible either way because "does this pad have
-                            // an analog trigger at all" is how you decide whether to switch it on.
+                            // Accented while the option is ON, muted while OFF. It stays visible
+                            // either way because "does this pad have an analog trigger at all" is
+                            // how you decide whether to switch it on.
                             //
                             // The accent tracks whether the OPTION is live, not whether the
                             // trigger is moving, so a resting 0% reads as accented the moment it
@@ -799,25 +794,32 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
             // Controller hotkeys now live in their own dedicated "Hotkeys" tab
             // (see HotkeysTab) so they're easier to find than buried under Pad.
             SettingsDivider()
-            val visibilityOff = str("setup.toggle.off")
-            val visibilityAuto = str("backend.renderer.auto")
-            val visibilityAlways = str("pad.onScreenControls.always")
-            IntSliderRow(
+            // Four named choices instead of one 0..12 slider where Off was the far-left stop and
+            // the seconds and the two modes shared a track. The stored values are unchanged.
+            val visibilityMode = TouchControls.visibilityMode.intValue
+            SegmentedRow(
                 label = str("pad.onScreenControls.label"),
-                value = TouchControls.visibilityMode.value,
-                min = 0,
-                max = TouchControls.VISIBILITY_ALWAYS,
+                // In the order of TouchControls.visibilityChoices.
+                options = listOf(
+                    str("backend.renderer.auto"),
+                    str("pad.onScreenControls.always"),
+                    str("setup.toggle.off"),
+                    str("pad.onScreenControls.autoHide"),
+                ),
+                selectedIndex = TouchControls.visibilityChoices.indexOf(TouchControls.visibilityChoice()),
                 description = str("pad.onScreenControls.description"),
-                valueFormatter = {
-                    when (it) {
-                        0 -> visibilityOff
-                        11 -> visibilityAuto
-                        TouchControls.VISIBILITY_ALWAYS -> visibilityAlways
-                        else -> "${it}s"
-                    }
-                },
-                onChange = { TouchControls.setVisibilityMode(it) },
+                onChange = { TouchControls.chooseVisibility(TouchControls.visibilityChoices[it]) },
             )
+            if (visibilityMode in 1..10) {
+                IntSliderRow(
+                    label = str("pad.onScreenControls.autoHideAfter"),
+                    value = visibilityMode,
+                    min = 1,
+                    max = 10,
+                    valueFormatter = { "${it}s" },
+                    onChange = { TouchControls.setVisibilityMode(it) },
+                )
+            }
             SettingsDivider()
             // Touch as Player 2: one person on a controller, another on the screen. Asked for by
             // players who share a device; Player 1 is the controller's, so nothing else changes.
@@ -846,6 +848,18 @@ fun PadTab(@Suppress("UNUSED_PARAMETER") state: MutableState<Settings>) {
                 description = str("pad.multiTouch.description"),
                 valueFormatter = { "${it}%" },
                 onChange = { TouchControls.setMultiTouchRadius(it / 100f) },
+            )
+            SettingsDivider()
+            // One travel for every touch stick: how far the thumb moves for full tilt. Longer
+            // leaves more of the drag for walking and slow aiming.
+            IntSliderRow(
+                label = str("pad.stickTravel.label"),
+                value = TouchControls.stickTravelPercent.intValue,
+                min = TouchControls.STICK_TRAVEL_MIN,
+                max = TouchControls.STICK_TRAVEL_MAX,
+                description = str("pad.stickTravel.description"),
+                valueFormatter = { "${it}%" },
+                onChange = { TouchControls.setStickTravelPercent(it) },
             )
             SettingsDivider()
             // L1/L2/R1/R2 touch areas cut to their artwork: without it the shoulder squares and

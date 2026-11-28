@@ -578,6 +578,8 @@ static inline ShaderConvertSelector GetConvertShaderMask(const GSTexture* src, c
 	return GetConvertShaderMask(src->GetFormat(), dst->GetFormat(), src_bpp, dst_bpp, red, green, blue, alpha);
 }
 
+// TFX pipeline key layout: begin. cmake/GSKeyLayoutId.cmake hashes what lies between these markers to name
+// the recorded key lists (GSDeviceVK::SetGameIdentity): a change here means old keys describe other pipelines.
 enum ChannelFetch
 {
 	ChannelFetch_NONE  = 0,
@@ -602,6 +604,7 @@ enum class HWBlendType
 	BMIX1_SRC_HALF          = 2, // Impossible blend will always be wrong on hw, divide Cs by 2.
 	BMIX2_OVERFLOW          = 3, // Blending Cs might overflow, try to compensate.
 };
+// TFX pipeline key layout: end.
 
 struct alignas(16) DisplayConstantBuffer
 {
@@ -694,8 +697,17 @@ struct HWBlend
 	BlendFactor src, dst;
 };
 
+/// What a backend keeps for one entry of the hardware renderer's state table, so that a draw of that state skips work
+/// the backend would repeat. Opaque to the renderer, which zeroes it when the entry is made.
+struct alignas(16) GSRowDeviceCache
+{
+	u8 bytes[48];
+};
+
 struct alignas(16) GSHWDrawConfig
 {
+	// TFX pipeline key layout: begin. cmake/GSKeyLayoutId.cmake hashes what lies between these markers to name
+	// the recorded key lists (GSDeviceVK::SetGameIdentity): a change here means old keys describe other pipelines.
 	enum class Topology: u8
 	{
 		Point,
@@ -720,11 +732,12 @@ struct alignas(16) GSHWDrawConfig
 				u8 point_size : 1;		///< Set when points need to be expanded without VS expanding.
 				VSExpand expand : 3;
 				u8 sprite_edge_clamp : 1; ///< ST carries each sprite's far-edge sample limit; see PSSelector::sprite_edge_clamp.
+				u8 sprite_ramp : 1; ///< ST carries each sprite's ramp marks; see PSSelector::sprite_ramp.
 			};
-			u8 key;
+			u16 key;
 		};
 		VSSelector(): key(0) {}
-		VSSelector(u8 k): key(k) {}
+		VSSelector(u16 k): key(k) {}
 
 		/// Returns true if the fixed index buffer should be used.
 		__fi bool UseFixedExpandIndexBuffer() const { return (expand == VSExpand::Point || expand == VSExpand::Sprite); }
@@ -732,7 +745,7 @@ struct alignas(16) GSHWDrawConfig
 		/// Return true if the index buffer should be bound as a vertex shader resource.
 		__fi bool UseVSExpandIndexBuffer() const { return (expand == VSExpand::TriangleAA1); }
 	};
-	static_assert(sizeof(VSSelector) == 1, "VSSelector is a single byte");
+	static_assert(sizeof(VSSelector) == 2, "VSSelector is two bytes");
 
 	struct PSSelector
 	{
@@ -866,6 +879,12 @@ struct alignas(16) GSHWDrawConfig
 				// last native pixel did. The limit rides in the vertex ST, which an FST sprite does
 				// not otherwise use; see CorrectSpriteCoverageForUpscale.
 				u32 sprite_edge_clamp : 1;
+
+				// A texel-coordinate sprite expanded in the vertex shader lowers U/V by a sixteenth of a
+				// texel past its first column/row on any axis that meets the console's ramp rule
+				// (GSCoordinateWalk.h, GSSpriteRampBias). The vertex shader decides per sprite and leaves
+				// the mark in ST; see GSRendererHW::SetupIA.
+				u32 sprite_ramp : 1;
 			};
 
 			struct
@@ -982,6 +1001,7 @@ struct alignas(16) GSHWDrawConfig
 	};
 	static_assert(sizeof(PSSelector) == 16, "PSSelector is 12 bytes");
 #pragma pack(pop)
+	// TFX pipeline key layout: end.
 	struct PSSelectorHash
 	{
 		std::size_t operator()(const PSSelector& p) const
@@ -1051,6 +1071,8 @@ struct alignas(16) GSHWDrawConfig
 			return (triln >= static_cast<u8>(GS_MIN_FILTER::Nearest_Mipmap_Nearest));
 		}
 	};
+	// TFX pipeline key layout: begin. cmake/GSKeyLayoutId.cmake hashes what lies between these markers to name
+	// the recorded key lists (GSDeviceVK::SetGameIdentity): a change here means old keys describe other pipelines.
 	struct DepthStencilSelector
 	{
 		union
@@ -1102,6 +1124,7 @@ struct alignas(16) GSHWDrawConfig
 		constexpr ColorMaskSelector(): key(0xF) {}
 		constexpr ColorMaskSelector(u8 c): key(0) { wrgba = c; }
 	};
+	// TFX pipeline key layout: end.
 
 #pragma pack(pop)
 	struct alignas(16) VSConstantBuffer
@@ -1257,6 +1280,8 @@ struct alignas(16) GSHWDrawConfig
 		}
 	};
 	// For hardware rendering backends
+	// TFX pipeline key layout: begin. cmake/GSKeyLayoutId.cmake hashes what lies between these markers to name
+	// the recorded key lists (GSDeviceVK::SetGameIdentity): a change here means old keys describe other pipelines.
 	struct BlendState
 	{
 		typedef u8 BlendOp; /*GSDevice::BlendOp*/
@@ -1295,6 +1320,7 @@ struct alignas(16) GSHWDrawConfig
 		// Blending has no effect if RGB is masked.
 		bool IsEffective(ColorMaskSelector colormask) const;
 	};
+	// TFX pipeline key layout: end.
 
 	enum class AlphaTestMode
 	{
@@ -1380,6 +1406,7 @@ struct alignas(16) GSHWDrawConfig
 	DestinationAlphaMode destination_alpha;
 	SetDATM datm;
 	bool line_expand;
+	bool ds_scratch; ///< ds is a temporary only this draw uses: nothing before or after it needs its contents.
 
 	struct AlphaPass
 	{
@@ -1432,6 +1459,20 @@ struct alignas(16) GSHWDrawConfig
 	/// scale, then resolve back with point sampling. Set only for +-1 counter draws, and only when
 	/// the device reports native_counter_draws. See GSRendererHW::IsColClipCounterDraw().
 	float colclip_native_scale;
+
+	/// A colour-wrap counter draw counted in the stencil buffer instead of the colour-clip copy (see
+	/// GSRendererHW::SetupStencilCounterDraw). The indices are sorted by the sign of the step: the
+	/// primitives before `minus_start` add +step to the written colour channels, the rest -step, and
+	/// primitives that add nothing are left out when nothing else of theirs is written. The backend
+	/// draws the two runs with stencil INCR_WRAP and DECR_WRAP (colour writes limited to alpha, which
+	/// the draw writes as usual), then adds step * count mod 256 into the RGB channels the colour mask
+	/// enables. Only set when the device reports stencil_counter.
+	struct StencilCounter
+	{
+		u32 minus_start; ///< First index of the -step primitives.
+		u8 step[3];      ///< The +step per RGB channel, in the target's 8-bit units (0x08 on a 16-bit target); 0 where unwritten.
+		bool enable;
+	} stencil_counter;
 
 	VSConstantBuffer cb_vs;
 	PSConstantBuffer cb_ps;
@@ -1550,6 +1591,7 @@ static inline u32 GetVertexAlignment(GSHWDrawConfig::VSExpand expand)
 }
 
 class GSPassScheduler;
+class GSRowEmitter;
 
 class GSDevice : public GSAlignedClass<32>
 {
@@ -1579,6 +1621,7 @@ public:
 		bool broken_point_sampler : 1; ///< Issue with AMD cards, see tfx shader for details
 		bool vs_expand            : 1; ///< Supports expanding points/lines/sprites in the vertex shader
 		bool sprite_edge_clamp    : 1; ///< The shaders implement PSSelector::sprite_edge_clamp.
+		bool sprite_ramp          : 1; ///< The shaders implement PSSelector::sprite_ramp.
 		bool primitive_id         : 1; ///< Supports primitive ID for use with prim tracking destination alpha algorithm
 		bool texture_barrier      : 1; ///< Supports sampling rt and hopefully texture barrier
 		bool multidraw_fb_copy    : 1; ///< Replacement for texture barrier.
@@ -1600,6 +1643,8 @@ public:
 		bool ordered_read_costs_per_draw : 1; ///< The driver-ordered road still waits for the GPU to drain before each draw that reads the destination (our generation-2 Turnip on Adreno 7xx). GSCopyRoadBlendingPolicy.h treats that road like the barrier road on such a device.
 		bool barrier_read_costs_per_draw : 1; ///< A per-draw texture barrier on this device was measured to cost about what a per-draw copy of the target does, as it does on a tiler: Adreno under Turnip and Apple silicon under Honeykrisp. Set by the Vulkan backend only. GSCopyRoadBlendingPolicy.h reads it to decide whether a destination read on the barrier road is expensive; everywhere it is false -- desktop Vulkan, GL, D3D, Metal -- the barrier road is treated as cheap, as it was before the policy existed.
 		bool stencil_buffer       : 1; ///< Supports stencil buffer, and can use for DATE.
+		bool stencil_on_request   : 1; ///< Depth buffers carry a stencil aspect only when created for stencil use (GSTexture::Usage::Stencil), because the device compresses depth alone but not depth with stencil. Vulkan only (PanVK on Bifrost).
+		bool date_reads_without_depth : 1; ///< DATE on a draw without a depth buffer avoids what a temporary depth buffer costs a tiler: read-only and non-overlapping draws read the target, and the rest neither load nor store theirs. Vulkan only (PanVK on Bifrost).
 		bool cas_sharpening       : 1; ///< Supports sufficient functionality for contrast adaptive sharpening.
 		bool test_and_sample_depth: 1; ///< Supports concurrently binding the depth-stencil buffer for sampling and depth testing.
 		bool no_ps2_z_quantization: 1; ///< Skip PS2 32-bit-fixed Z floor (saves SPIR-V DepthReplacing → re-enables early-ZS on tilers).
@@ -1613,7 +1658,10 @@ public:
 		bool broken_mad_deinterlace : 1; ///< Driver can't reliably preserve/read the two-bank FastMAD history target.
 		bool broken_blend_constant : 1; ///< Driver applies a CONST_COLOR / INV_CONST_COLOR blend factor as if the constant were zero. A fixed (AFIX) factor rides the second fragment output instead -- see GSBlendConstantPolicy.h.
 		bool native_counter_draws : 1; ///< Can draw a fresh convert-and-resolve colclip draw at native resolution (GSHWDrawConfig::colclip_native_scale).
+		bool stencil_counter : 1; ///< Can count a colour-wrap counter draw in the stencil buffer and add the count into the target (GSHWDrawConfig::stencil_counter). Vulkan only: needs the stencil buffer and a sampled stencil aspect.
+		bool destination_alpha_loop : 1; ///< Copy road for self-reads, except a destination-alpha draw in the stencil-one mode, which reads the target in the pass under a declared feedback loop with one barrier instead of building its stencil in a setup pass. Vulkan only (Turnip on the Adreno 613); see GSSelfReadRoadPolicy.h.
 		GSFeedbackCarry feedback_carry; ///< Which draws may keep the open pass's feedback-loop bits. Vulkan only; see GSDrawRoad.h.
+		u8 sub_texel_precision_bits; ///< Fractional bits the sampler keeps of a texel coordinate (Vulkan's subTexelPrecisionBits), so how far it may round one. 0 = not known; read as Vulkan's minimum, 4.
 		FeatureSupport()
 		{
 			memset(this, 0, sizeof(*this));
@@ -1656,6 +1704,8 @@ public:
 	};
 	using RecycledTexture = std::unique_ptr<GSTexture, TextureRecycleDeleter>;
 
+	// TFX pipeline key layout: begin. cmake/GSKeyLayoutId.cmake hashes what lies between these markers to name
+	// the recorded key lists (GSDeviceVK::SetGameIdentity): a change here means old keys describe other pipelines.
 	enum BlendFactor : u8
 	{
 		// HW blend factors
@@ -1669,10 +1719,14 @@ public:
 		// HW blend operations
 		OP_ADD, OP_SUBTRACT, OP_REV_SUBTRACT
 	};
+	// TFX pipeline key layout: end.
 	// clang-format on
 
 protected:
 	std::string m_name = "Unknown";
+	/// Why Create() failed, when the backend knows and has not reported it itself. GSopen adds it
+	/// to its "Failed to create render device" report.
+	std::string m_create_error;
 	FeatureSupport m_features;
 	u32 m_max_texture_size = 0;
 	// ★ Unknown, NOT Adreno. Defaulting to a real vendor meant every backend that never calls
@@ -1703,6 +1757,7 @@ protected:
 
 	u32 m_frame = 0; // for ageing the pool
 	u32 m_frames_since_pool_cleanup = 0;
+	u32 m_depth_stencil_until = 0; // stencil_on_request: new depth gets stencil while m_frame is below this
 
 private:
 	std::array<FastList<GSTexture*>, 2> m_pool; // [texture, target]
@@ -1757,10 +1812,12 @@ protected:
 	/// as NTSC phase alternation see exactly the cadence RetroArch gives them: one count per
 	/// emulated frame, duplicates included. Owned here rather than per backend for that reason.
 	size_t m_shader_chain_frame_count = 0;
-	/// Chain source (native-res downscale of m_current) and target (on-screen size). Dedicated
-	/// rather than ping-ponged over m_merge/m_target_tmp — those get resized back to internal
-	/// size by the next Merge(), which deleted and re-created two full-size textures per frame.
+	/// Chain source (native-res downscale of m_current), scaled output below 100% Shader
+	/// Resolution, and final target (on-screen size). Dedicated rather than ping-ponged over
+	/// m_merge/m_target_tmp — those get resized back to internal size by the next Merge(),
+	/// which deleted and re-created two full-size textures per frame.
 	GSTexture* m_shader_chain_source = nullptr;
+	GSTexture* m_shader_chain_out = nullptr;
 	GSTexture* m_shader_chain_target = nullptr;
 	GSTexture* m_cas = nullptr;
 	GSTexture* m_mfx_output = nullptr; ///< MetalFX spatial upscale destination (Metal backend).
@@ -1773,6 +1830,11 @@ protected:
 	/// Render passes are coalesced by holding draws here until something needs to observe
 	/// the target. See GSPassScheduler and FlushDeferredDraws().
 	std::unique_ptr<GSPassScheduler> m_pass_scheduler;
+	/// The order rows are recorded in, and the last base's twin key (GSRowEmitter.h). Only where the backend says rows
+	/// may wait (m_rows_defer) and the render-pass scheduler is off.
+	std::unique_ptr<GSRowEmitter> m_rows;
+	u64 m_rows_serial = 0; ///< raised by every DrawRow: what a backend asks about one row it may keep for that row
+	bool m_rows_defer = false;
 	u32 m_deferred_draw_count = 0;
 	bool m_flushing = false;
 
@@ -1877,6 +1939,33 @@ protected:
 	virtual void DoConvertToIndexedTexture(GSTexture* sTex, float sScale, u32 offsetX, u32 offsetY, u32 SBW, u32 SPSM, GSTexture* dTex, u32 DBW, u32 DPSM) = 0;
 	virtual void DoFilteredDownsampleTexture(GSTexture* sTex, GSTexture* dTex, u32 downsample_factor, const GSVector2i& clamp_min, const GSVector4& dRect) = 0;
 	virtual void DoRenderHW(GSHWDrawConfig& config) = 0;
+	/// Draws one state-table row on the bases' side: now, or into the backend's open group, which is recorded before
+	/// anything else is (GSRowEmitter.h). The default is the ordinary draw.
+	virtual void DoDrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache) { DoRenderHW(config); }
+
+	// The row emitter's backend (GSRowEmitter.h). Only where m_rows_defer.
+	/// Takes a row into the backend's open group of the bases' side, or opens one with it (recording an open group it
+	/// cannot join first). False: the row is drawn now, after the open group (RowsRecordOpen, then DoDrawRow).
+	virtual bool RowsJoin(GSHWDrawConfig& config, GSRowDeviceCache& cache) { return false; }
+	/// Records the backend's open group of the bases' side, if there is one.
+	virtual void RowsRecordOpen() {}
+	/// Holds the twin of the remembered base: writes what it needs to record it later, after later bases. False: not
+	/// held, and the twin is drawn now.
+	virtual bool RowsHoldTwin(GSHWDrawConfig& config, GSRowDeviceCache& cache) { return false; }
+	/// Whether a base may be recorded ahead of the held twins without changing the pass it is drawn in.
+	virtual bool RowsMayGoAhead(const GSHWDrawConfig& config) { return true; }
+	/// Records what the backend holds: its open group of the bases' side, then the held twins in arrival order.
+	virtual void RowsEmit() {}
+	/// Forgets what the backend holds without recording it (the device is going away).
+	virtual void RowsDrop() {}
+	/// Whether the backend holds anything not recorded yet: an open group of the bases' side, or held twins.
+	virtual bool RowsOpen() const { return false; }
+	/// A draw that is not a row: rows after it are not consecutive with the rows before it.
+	virtual void RowsOtherDraw() {}
+	/// Recounts what is deferred after the backend opened or recorded a group of its own accord.
+	void UpdateDeferredCount();
+	/// Records the pending rows (GSRowEmitter.h), not what the render-pass scheduler holds: a backend's pass end.
+	void FlushDeferredRows();
 	virtual void DoBeginDSAsRT(GSTexture* ds, const GSVector4i& drawarea);
 	virtual PresentResult DoBeginPresent(bool frame_skip) = 0;
 
@@ -1886,6 +1975,9 @@ public:
 
 	/// Returns a string containing current adapter in use.
 	const std::string& GetName() const { return m_name; }
+
+	/// Why Create() failed, or empty. See m_create_error.
+	const std::string& GetCreateError() const { return m_create_error; }
 
 	GSTexture* GetColorClipTexture() const { return m_colclip_rt; }
 		
@@ -1945,6 +2037,7 @@ public:
 	static int GetMipmapLevelsForSize(int width, int height);
 
 	__fi u64 GetPoolMemoryUsage() const { return m_pool_memory_usage; }
+	__fi u32 GetFrame() const { return m_frame; }
 
 	__fi FeatureSupport Features() const { return m_features; }
 	__fi u32 GetMaxTextureSize() const { return m_max_texture_size; }
@@ -2152,8 +2245,19 @@ public:
 	GSTexture* CreateFeedbackTarget(const GSVector2i& size, GSTexture::Format format, bool clear = true, bool prefer_reuse = true);
 	GSTexture* CreateShaderWriteTarget(int w, int h, GSTexture::Format format, bool clear = true, bool prefer_reuse = true);
 	GSTexture* CreateShaderWriteTarget(const GSVector2i& size, GSTexture::Format format, bool clear = true, bool prefer_reuse = true);
-	GSTexture* CreateDepthStencil(int w, int h, bool clear = true, bool prefer_reuse = true);
-	GSTexture* CreateDepthStencil(const GSVector2i& size, bool clear = true, bool prefer_reuse = true);
+	/// stencil: the caller draws with stencil on it (see FeatureSupport::stencil_on_request).
+	GSTexture* CreateDepthStencil(int w, int h, bool clear = true, bool prefer_reuse = true, bool stencil = false);
+	GSTexture* CreateDepthStencil(const GSVector2i& size, bool clear = true, bool prefer_reuse = true, bool stencil = false);
+
+	/// Whether a draw on this depth buffer may use stencil. Without one, DATE makes a temporary that can.
+	bool DepthHasStencil(const GSTexture* ds) const
+	{
+		return m_features.stencil_buffer &&
+		       (!ds || !m_features.stencil_on_request || (ds->GetUsage() & GSTexture::Usage::Stencil));
+	}
+
+	/// Gives depth kept without stencil (stencil_on_request) a stencil aspect, keeping its contents and object.
+	virtual void GiveDepthStencil(GSTexture* ds) {}
 	GSTexture* CreateTexture(int w, int h, int mipmap_levels, GSTexture::Format format, bool prefer_reuse = false);
 	GSTexture* CreateTexture(const GSVector2i& size, int mipmap_levels, GSTexture::Format format, bool prefer_reuse = false);
 	GSTexture* CreateCompatible(GSTexture* tex, bool clear = true, bool prefer_reuse = true);
@@ -2229,6 +2333,15 @@ public:
 	/// GSPassScheduler. Any device entry point that could observe the result flushes
 	/// first, so the deferral is invisible.
 	void RenderHW(GSHWDrawConfig& config);
+
+	/// A draw whose state came from the hardware renderer's state table (GSDrawRow.h), with that entry's device cache.
+	/// A backend may draw it with less work than RenderHW where nothing about the draw needs more; the default draws
+	/// it like any other.
+	/// The twin of the base drawn just before it may be held back (GSRowEmitter.h) and recorded when something could
+	/// observe it, after later bases on the same targets.
+	void DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache);
+
+
 
 	/// Emits any draws the render-pass scheduler is holding back, in an order that
 	/// preserves what every deferred draw would have seen had it run immediately.
