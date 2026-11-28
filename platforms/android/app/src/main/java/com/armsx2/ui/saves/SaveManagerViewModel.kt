@@ -95,11 +95,12 @@ class SaveManagerViewModel(application: Application) : AndroidViewModel(applicat
             fail(I18n.get("savestate.error.load"))
             return
         }
-        val autosave = if (entry.id.kind == SaveKind.Autosave) entry.id.autosaveIndex ?: 1 else null
         viewModelScope.launch {
             val running = withContext(Dispatchers.IO) { runningGameSerial() }
             if (running.equals(group.serial, ignoreCase = true)) {
-                val ok = withContext(Dispatchers.IO) { runCatching { loadIntoRunningGame(entry, autosave) }.getOrDefault(false) }
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching { NativeApp.loadStateFromFile(entry.file.absolutePath) == 1 }.getOrDefault(false)
+                }
                 if (ok) {
                     leave()
                     if (MainActivityRuntime.eState.value == EmuState.PAUSED) MainActivityRuntime.resume()
@@ -111,22 +112,10 @@ class SaveManagerViewModel(application: Application) : AndroidViewModel(applicat
                     // The manager is gone by the time a boot-time load fails, so say so on the game.
                     if (!ok) Toast.makeText(getApplication(), I18n.get("savestate.error.load"), Toast.LENGTH_LONG).show()
                 }
-                val queued = if (autosave != null) {
-                    MainActivityRuntime.launchGameFromAutosave(game, autosave, onResult)
-                } else {
-                    MainActivityRuntime.launchGameFromSaveFile(game, entry.file.absolutePath, onResult)
-                }
+                val queued = MainActivityRuntime.launchGameFromSaveFile(game, entry.file.absolutePath, onResult)
                 if (queued) leave() else fail(I18n.get("savestate.error.load"))
             }
         }
-    }
-
-    /** An autosave goes through the core's autosave loaders (1 is the newest), a numbered slot or a
-     *  backup copy of one through load-by-file; the core accepts nothing else by file. */
-    private fun loadIntoRunningGame(entry: SaveEntry, autosave: Int?): Boolean = when {
-        autosave == null -> NativeApp.loadStateFromFile(entry.file.absolutePath) == 1
-        autosave > 1 -> NativeApp.loadAutosaveStateAt(autosave)
-        else -> NativeApp.loadAutosaveState()
     }
 
     private fun runningGameSerial(): String =
@@ -144,8 +133,8 @@ class SaveManagerViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    /** Copy this game's numbered saves into a new timestamped folder under `backups/`. Autosaves are
-     *  left out: a copy of one could not be loaded back from there (see [SaveEntry.canLoad]). */
+    /** Copy this game's numbered saves into a new timestamped folder under `backups/`. Autosaves
+     *  are rotated separately and left out. */
     fun backup(group: SaveGameGroup) {
         val files = group.set.slots
         if (files.isEmpty()) {

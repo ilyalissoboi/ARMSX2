@@ -1714,13 +1714,10 @@ open class MainActivityRuntime : ComponentActivity() {
         @Volatile
         private var pendingFileLoadOnBoot: PendingFileLoad? = null
 
-        /** A load to run once the booted game is up. [autosave] is the autosave to load (1 = newest)
-         *  instead of the file at [path]: the core's load-by-file only accepts a numbered slot's
-         *  name, so an autosave has to go through its own loaders. */
+        /** A save-state file to load once the booted game is up. */
         private data class PendingFileLoad(
             val path: String,
             val onResult: (Boolean) -> Unit,
-            val autosave: Int? = null,
         )
 
         private fun failPendingFileLoadOnBoot() {
@@ -1741,16 +1738,11 @@ open class MainActivityRuntime : ComponentActivity() {
         /**
          * Boot [game] and load the save-state file at [path] once it is running; [onResult] gets
          * whether the load worked, on the main thread. Takes the file itself rather than a slot
-         * number so a numbered slot or a backup copy of one loads whichever of the save folders it
-         * sits in. (Not an autosave: see [launchGameFromAutosave].) Launching over a running game
-         * stops that one first.
+         * number or autosave ordinal so numbered slots, autosaves, and backup copies all load
+         * whichever save folder they sit in. Launching over a running game stops that one first.
          */
         fun launchGameFromSaveFile(game: GameInfo, path: String, onResult: (Boolean) -> Unit): Boolean =
             path.isNotBlank() && launchWithPendingLoad(game, PendingFileLoad(path, onResult))
-
-        /** Boot [game] and load its autosave number [n] (1 = the newest) once it is running. */
-        fun launchGameFromAutosave(game: GameInfo, n: Int, onResult: (Boolean) -> Unit): Boolean =
-            launchWithPendingLoad(game, PendingFileLoad("", onResult, autosave = n))
 
         private fun launchWithPendingLoad(game: GameInfo, pending: PendingFileLoad): Boolean {
             val launchPath = if (game.uri.scheme == "file") {
@@ -1947,17 +1939,6 @@ open class MainActivityRuntime : ComponentActivity() {
                         return
                     }
                     if (requestedFile != null) {
-                        val autosave = requestedFile.autosave
-                        if (autosave != null) {
-                            // The core finds an autosave itself, by the running game's name, and
-                            // says no until the game's disc ID is known, so keep asking.
-                            val ok = runCatching {
-                                if (autosave > 1) NativeApp.loadAutosaveStateAt(autosave) else NativeApp.loadAutosaveState()
-                            }.getOrDefault(false)
-                            if (!ok && ++attempts < 60) handler.postDelayed(this, 250)
-                            else requestedFile.onResult(ok)
-                            return
-                        }
                         val status = runCatching { NativeApp.loadStateFromFile(requestedFile.path) }.getOrDefault(-1)
                         if (status == 0 && ++attempts < 60) handler.postDelayed(this, 250)
                         else requestedFile.onResult(status == 1)

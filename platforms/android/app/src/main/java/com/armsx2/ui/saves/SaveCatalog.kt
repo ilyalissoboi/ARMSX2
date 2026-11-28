@@ -55,11 +55,11 @@ data class SaveEntry(
     val serial: String get() = id.serial
 
     /**
-     * Whether the Save Manager can load this file. The core loads an autosave only through its own
-     * loaders, which look the file up by name in the save folder, so a backup copy of one, sitting
-     * in a subfolder, cannot be loaded from there. It can still be deleted.
+     * Whether the Save Manager can load this file. `loadStateFromFile` loads numbered slots,
+     * autosaves, and backup copies of either directly by path while still verifying the file name
+     * matches the running game's serial and CRC.
      */
-    val canLoad: Boolean get() = !(isBackup && id.kind == SaveKind.Autosave)
+    val canLoad: Boolean get() = true
 }
 
 /** Every save of one game, already ordered for display. */
@@ -115,7 +115,7 @@ object SaveCatalog {
         return found
             .groupBy { e ->
                 if (e.isBackup) "backup|" + e.file.absoluteFile.normalize().path
-                else "${e.serial}|${e.id.kind}|${e.id.slot ?: e.id.autosaveIndex}"
+                else "${e.serial}|${e.id.crc}|${e.id.kind}|${e.id.slot ?: e.id.autosaveIndex}"
             }
             .values
             .map { copies -> copies.maxByOrNull { it.modified }!! }

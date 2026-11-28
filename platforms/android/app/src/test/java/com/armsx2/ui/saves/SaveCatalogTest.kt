@@ -61,6 +61,16 @@ class SaveCatalogTest {
     }
 
     @Test
+    fun savesWithSameSerialAndSlotButDifferentCrcAreKeptSeparate() {
+        val root = tmp.newFolder("sstates")
+        save(root, "SCUS-97328 (77E61C8A).02.p2s", modified = 1_000)
+        save(root, "SCUS-97328 (DEADBEEF).02.p2s", modified = 9_000)
+        val found = SaveCatalog.scan(listOf(root))
+        assertEquals(2, found.size)
+        assertEquals(setOf("77E61C8A", "DEADBEEF"), found.map { it.id.crc }.toSet())
+    }
+
+    @Test
     fun backupsAreFlaggedAndNeverMergedWithTheLiveSave() {
         val root = tmp.newFolder("sstates")
         save(root, "SCUS-97328 (77E61C8A).02.p2s", modified = 5_000)
@@ -95,17 +105,14 @@ class SaveCatalogTest {
     }
 
     @Test
-    fun aBackupCopyOfAnAutosaveCannotBeLoadedButEverythingElseCan() {
+    fun everySaveIncludingAutosaveBackupsCanBeLoaded() {
         val root = tmp.newFolder("sstates")
         save(root, "SLES-53998 (03F8D7E0).autosave.p2s", modified = 1_000)
         save(root, "SLES-53998 (03F8D7E0).autosave.p2s", modified = 2_000, sub = "backups/1")
         save(root, "SLES-53998 (03F8D7E0).01.p2s", modified = 3_000, sub = "backups/1")
         val found = SaveCatalog.scan(listOf(root))
-        val (cannot, can) = found.partition { it.isBackup && it.id.kind == SaveKind.Autosave }
-        assertEquals(1, cannot.size)
-        assertTrue(cannot.none { it.canLoad })
-        assertEquals(2, can.size)
-        assertTrue(can.all { it.canLoad })
+        assertEquals(3, found.size)
+        assertTrue(found.all { it.canLoad })
     }
 
     @Test

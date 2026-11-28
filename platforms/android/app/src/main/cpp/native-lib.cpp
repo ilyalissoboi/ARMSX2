@@ -4740,14 +4740,35 @@ Java_kr_co_iefriends_pcsx2_NativeApp_loadStateFromSlot(JNIEnv *env, jclass clazz
 
 static bool SaveStatePathMatchesCurrentGame(std::string_view path) {
     const std::string_view name = Path::GetFileName(path);
+    const std::string serial = VMManager::GetDiscSerial();
+    const u32 crc = VMManager::GetDiscCRC();
+
     const std::string_view suffix = name.size() >= 7 ? name.substr(name.size() - 7) : std::string_view();
-    if (suffix.size() != 7 || suffix[0] != '.' || suffix[1] < '0' || suffix[1] > '9' ||
-        suffix[2] < '0' || suffix[2] > '9' || suffix.substr(3) != ".p2s")
+    if (suffix.size() == 7 && suffix[0] == '.' && suffix[1] >= '0' && suffix[1] <= '9' &&
+        suffix[2] >= '0' && suffix[2] <= '9' && suffix.substr(3) == ".p2s") {
+        const s32 slot = (suffix[1] - '0') * 10 + (suffix[2] - '0');
+        const std::string expected = VMManager::GetSaveStateFileName(serial.c_str(), crc, slot);
+        return !expected.empty() && name == Path::GetFileName(expected);
+    }
+
+    const std::string autosave = VMManager::GetSaveStateFileName(
+        serial.c_str(), crc, VMManager::SAVESTATE_SLOT_AUTOSAVE);
+    if (autosave.empty())
         return false;
-    const s32 slot = (suffix[1] - '0') * 10 + (suffix[2] - '0');
-    const std::string expected = VMManager::GetSaveStateFileName(
-        VMManager::GetDiscSerial().c_str(), VMManager::GetDiscCRC(), slot);
-    return !expected.empty() && name == Path::GetFileName(expected);
+    const std::string_view newest = Path::GetFileName(autosave);
+    if (name == newest)
+        return true;
+    if (!newest.ends_with(".p2s") || !name.ends_with(".p2s"))
+        return false;
+    const std::string_view stem = newest.substr(0, newest.size() - 4);
+    if (name.size() <= stem.size() + 5 || !name.starts_with(stem) || name[stem.size()] != '.')
+        return false;
+    const std::string_view index = name.substr(stem.size() + 1, name.size() - stem.size() - 5);
+    for (char c : index) {
+        if (c < '0' || c > '9')
+            return false;
+    }
+    return !index.empty();
 }
 
 extern "C"
