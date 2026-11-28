@@ -781,11 +781,12 @@ data class GraphicsSettings(
      *  off regardless of the flag, and it's a no-op if this build has no librashader. */
     val shaderChainEnabled: Boolean = false,
     val shaderChainPreset: String = "",
-    /** EmuCore/GS/ShaderChainScale: the share of full size the chain runs at, in percent. The
-     *  game's picture is shrunk by it going in, and the chain's picture is scaled up from it to
-     *  the screen. 67 by default, about 0.44 of the pixels, which is what makes a heavy preset
-     *  playable on a phone GPU. The core's own default stays 100 for builds with no control for it. */
-    val shaderChainScale: Int = 67,
+    /** EmuCore/GS/ShaderChainScale: the share of full screen size the chain renders its
+     *  output at, in percent, before scaling up to the screen. 100 by default in this fork:
+     *  the chain already receives a native-res SSAA source (plus dynamic rendering and
+     *  composition skipping), so full-res output keeps CRT masks crisp out of the box while
+     *  still letting heavy presets step down to 75/67/50%. */
+    val shaderChainScale: Int = 100,
     /** EmuCore/GS/LsfgEnabled + /LsfgMultiplier + /LsfgDllPath — LSFG frame generation,
      *  inserted into the Vulkan present path. Off unless the user both enables it AND
      *  supplies their own Lossless.dll: the interpolation shaders are read out of that
