@@ -62,7 +62,7 @@ for t in "${TIERS[@]}"; do
 	echo "- ARMSX2-$VN-${t%%|*}.apk: ${t#*|}"
 done
 echo
-echo "Each APK carries both the 4K-page and 16K-page cores and is built with PGO. Memory card sync works in every tier."
+echo "Each APK carries a single unified core that works on both 4K-page and 16K-page devices and is built with PGO. Memory card sync works in every tier."
 echo
 
 # Every published fork release, newest first, without this one.
